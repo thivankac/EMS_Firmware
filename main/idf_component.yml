@@ -1,0 +1,3 @@
+dependencies:
+  clavdaota:
+    git: https://github.com/victusx/ClavdaOTA-Release.git

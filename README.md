@@ -1,0 +1,152 @@
+# EMS Firmware Guide (`EMS_t1`)
+
+Firmware for the **EV Charging Hub Energy Management System (EMS)** running on the **ESP32-S3-WROOM-1U-N16R8** (16 MB Flash, 8 MB PSRAM) using **ESP-IDF v6.1.1**.
+---
+
+## 1. What the Firmware Does Today
+
+1. **Measures 3-Phase AC Grid Power & Energy:** Reads phase voltages (`Va`, `Vb`, `Vc`), currents (`Ia`, `Ib`, `Ic`), frequency (`Hz`), total active power (`W`), power factor (`PF`), and cumulative energy (`kWh`) from the onboard `JSY-MK-333G` meter module.
+2. **Monitors 18650 Backup Battery:** Reads battery voltage via ADC and charger status pins (`TP5400`) to calculate State of Charge (`SoC %`) and charging state (`Charging`, `Full`, `Discharging`).
+3. **Drives the Local OLED Display:** Shows 3 pages on a portrait `64x128` SSD1306 OLED screen; pressing button **K1** cycles through pages with a short buzzer beep.
+4. **Connects to Wi-Fi & Clavda:** Joins Wi-Fi and connects to Clavda for live dashboard telemetry/controls, remote Serial Monitor CLI commands (`help`, `status`, `meter`, `bat`, `log`, `relay`, `rail`, etc.), and Over-The-Air (OTA) firmware updates.
+5. **Logs Readings to Flash (SPIFFS):** Saves 3-phase meter readings every 5 seconds to `/spiffs/meter.csv` for graphing/export (`log dump`).
+6. **RS-485 Driver Ready:** Initializes `UART_NUM_2` and the `5VDC_CAN/485` rail for RS-485 communication (`rs485 <text>` CLI or future EV charger Modbus RTU).
+
+---
+
+## 2. Project File Structure
+
+```text
+EMS_t1/
+├── CMakeLists.txt              # Top-level ESP-IDF project file
+├── partitions.csv              # 16 MB flash layout (NVS, OTA slots, coredump, SPIFFS)
+├── sdkconfig                   # ESP-IDF configuration (16 MB flash, custom partition table)
+├── components/
+│   └── jsy_mk333g/             # Reusable Modbus RTU driver for the JSY-MK-333G 3-phase meter
+│       ├── jsy_mk333g.h        # Register addresses, status codes, jsy_measurements_t struct
+│       └── jsy_mk333g.c        # CRC16, Modbus frame builder/parser, measurement decoder
+└── main/
+    ├── CMakeLists.txt          # Lists source files and ESP-IDF component dependencies
+    ├── main.c                  # Entry point (app_main), FreeRTOS tasks, OLED UI, Clavda CLI
+    ├── board.h / board.c       # GPIO pin definitions, relays, buzzer, LED, switched power rails
+    ├── energy_meter.h / .c     # Background task polling the JSY-MK-333G meter safely
+    ├── em_port.h / .c          # UART1 low-level send/receive used by energy_meter
+    ├── battery.h / .c          # ADC1 voltage divider reading, SoC table, TP5400 charger pins
+    ├── ssd1306.h / .c          # I2C OLED driver with 90-degree portrait rotation & drawing API
+    ├── wifi_app.h / .c         # Wi-Fi SSID/password defaults & live IP/RSSI status helpers
+    ├── rs485_port.h / .c       # UART2 RS-485 driver (auto hardware direction via SN65HVD11HD)
+    ├── meter_log.h / .c        # SPIFFS CSV logger (/spiffs/meter.csv) and dump/clear helpers
+    ├── ems_dash.h / .c         # Clavda Dashboard widgets & relay/buzzer control callbacks
+    └── clavda_device.h         # Device credentials & CA certificates for Clavda (keep secret)
+```
+
+---
+
+## 3. Hardware Pin Map (`main/board.h`)
+
+| Subsystem | Pin Macro | ESP32-S3 GPIO | Notes |
+|---|---|---|---|
+| Status LED | `PIN_LED` | GPIO 1 | Blinks every 1 s (`heartbeat_task`) |
+| Buzzer | `PIN_BUZZER` | GPIO 16 | Short beep on K1 press or `beep` command |
+| Relays | `PIN_RELAY1`, `PIN_RELAY2` | GPIO 38, GPIO 39 | 5 V relays (`RLY1`, `RLY2`) |
+| Power Rails | `PIN_EN_EM_3V3`, `PIN_EN_CAN485_5V`, `PIN_EN_PCIE_3V3` | GPIO 17, GPIO 13, GPIO 12 | Load switches for Meter, CAN/RS485, Mini PCIe |
+| Energy Meter UART | `PIN_EM_TX`, `PIN_EM_RX` | GPIO 15, GPIO 7 | `UART_NUM_1`, 9600 baud |
+| RS-485 UART | `PIN_RS485_TX`, `PIN_RS485_RX` | GPIO 8, GPIO 9 | `UART_NUM_2`, hardware auto-DE/RE |
+| CAN Bus | `PIN_CAN_TX`, `PIN_CAN_RX` | GPIO 11, GPIO 10 | `TCAN1044` transceiver (not yet enabled in firmware) |
+| OLED I2C | `PIN_I2C_SDA`, `PIN_I2C_SCL` | GPIO 42, GPIO 2 | SSD1306 display (`0x3C` or `0x3D`) |
+| Battery & Charger | `PIN_BAT_ADC`, `PIN_CHRG_N`, `PIN_STDBY_N` | GPIO 4, GPIO 5, GPIO 6 | ADC1_CH3 + TP5400 active-low status |
+| Buttons | `PIN_K1`, `PIN_K4`, `PIN_BOOT_BUTTON` | GPIO 40, GPIO 41, GPIO 0 | `K1` cycles OLED pages; `K4` triggers TPS3422 >7.5 s hardware reset |
+| Hard Power Reset | `PIN_PWR_RST` | GPIO 18 | **Caution:** driving HIGH power-cycles the whole board |
+
+---
+
+## 4. How the Firmware Runs (FreeRTOS Tasks)
+
+ESP-IDF runs **FreeRTOS**, which lets multiple loops ("tasks") run concurrently:
+
+1. **`app_main()` (`main.c`):**
+   * Initializes board GPIOs (`board_init`), battery ADC (`battery_init`), RS-485 (`rs485_port_init(9600)`), and SPIFFS CSV logger (`meter_log_init`).
+   * Registers Clavda dashboard widgets (`ems_dash_init`), then starts Wi-Fi (`clavda_wifi_begin`) and Clavda (`clavda_begin`).
+   * Spawns the background tasks below, then loops every **20 ms** calling `clavda_loop()`, updating the Clavda dashboard every **2 seconds** (`ems_dash_update`), and printing a structured report + appending a CSV row every **5 seconds**.
+2. **`energy_meter_task` (`energy_meter.c`):**
+   * Powers on `BOARD_RAIL_EM_3V3`, waits for the `JSY-MK-333G` meter ID (`0x0333`), then continuously reads registers `0x0100`–`0x0121`.
+   * Stores the latest reading behind a mutex (`s_lock`) so other tasks can safely read it anytime via `energy_meter_get(&s)`.
+3. **`display_task` (`main.c`):**
+   * Polls **K1** every 50 ms for instant page switching and refreshes the OLED every 1 second across 3 pages:
+     * **Page 1 (`EMS 3-PHASE`):** Grid/Wi-Fi status, frequency, `Va/Ia`, `Vb/Ib`, `Vc/Ic`, total power (`W`), and alternating `E (kWh)` / `PF`.
+     * **Page 2 (`BATTERY 18650`):** SoC %, bar gauge, voltage, state, and `CHRG`/`STDBY` pins.
+     * **Page 3 (`SYS NETWORK`):** Wi-Fi status, RSSI, IP address, uptime, and meter poll counters.
+4. **`heartbeat_task` (`main.c`):** Blinks the status LED (100 ms ON, 900 ms OFF).
+
+---
+
+## 5. Remote Commands (Clavda Serial Monitor)
+
+Open the device's Serial Monitor in Clavda and type any of these commands:
+
+| Command | Description |
+|---|---|
+| `help` | List all available commands |
+| `status` | Firmware version, uptime, free heap, reset reason, Wi-Fi IP/RSSI, OLED page |
+| `meter` | 3-phase voltages, currents, power (`W`), energy (`kWh`), frequency, PF, poll stats |
+| `log` | Show CSV logging status (`ON`/`OFF`), row count, and `/spiffs/meter.csv` size |
+| `log start` / `log stop` | Start or pause CSV recording |
+| `log dump` | Stream `/spiffs/meter.csv` to the serial monitor for export/graphing |
+| `log clear` | Erase `/spiffs/meter.csv` and write a fresh header |
+| `bat` | Battery voltage, SoC %, charging state, `CHRG`/`STDBY` pins |
+| `relays` | Show `RLY1` and `RLY2` states |
+| `relay <1\|2> <on\|off>` | Turn `RLY1` or `RLY2` ON or OFF (e.g. `relay 1 on`) |
+| `rails` | Show `EM_3V3`, `CAN485_5V`, and `PCIE_3V3` states |
+| `rail <em\|can485\|pcie> <on\|off>` | Switch a power rail ON or OFF |
+| `rs485 <text>` | Transmit `<text>` over the RS-485 bus (`CN2`) |
+| `page <1\|2\|3>` | Remotely switch the OLED display page |
+| `beep` | Sound the buzzer for 100 ms |
+| `reboot` | Perform a clean software restart |
+
+---
+
+## 6. Clavda Dashboard Widgets (`main/ems_dash.c`)
+
+Create widgets in the Clavda web console with these exact IDs (exit **Edit** mode to press toggles/buttons):
+
+| Widget ID | Type | Description |
+|---|---|---|
+| `grid_status` | Status | `"Mains OK"` / `"Mains LOST"` / `"Waiting Meter"` |
+| `total_power` | Value / Gauge | Total active power (`W`) |
+| `power_history` | Line chart | Total active power (`W`) sampled every 2 s |
+| `total_energy` | Value | Cumulative energy (`kWh`) |
+| `frequency` | Value | Grid frequency (`Hz`) |
+| `power_factor` | Value | Total power factor |
+| `voltage_a`, `voltage_b`, `voltage_c` | Value | Phase A, B, C voltages (`V`) |
+| `current_a`, `current_b`, `current_c` | Value | Phase A, B, C currents (`A`) |
+| `bat_soc` | Gauge / Value | 18650 battery SoC (`%`) |
+| `bat_voltage` | Value | Battery voltage (`V`) |
+| `bat_state` | Status | `Charging` / `Full` / `Discharging` / `Not Connected` |
+| `relay_1`, `relay_2` | Toggle | Switch `RLY1` / `RLY2` remotely |
+| `beep_btn` | Toggle / Button | Triggers a 100 ms buzzer beep |
+
+---
+
+## 7. Flash Partition Table (`partitions.csv`)
+
+The 16 MB flash is divided as follows:
+
+* **`nvs` (24 KB):** Stores Wi-Fi calibration and Clavda device identity.
+* **`otadata` (8 KB):** Tracks which OTA app slot (`ota_0` or `ota_1`) to boot.
+* **`coredump` (64 KB):** Saves crash diagnostics if the firmware panics.
+* **`ota_0` & `ota_1` (4 MB each):** Dual app slots enabling safe Clavda OTA updates with automatic rollback.
+* **`storage` (7 MB):** SPIFFS partition storing `/spiffs/meter.csv` (capped at 5 MB).
+
+---
+
+## 8. Building & Flashing
+
+1. **Change Wi-Fi credentials (if needed):** Edit `WIFI_DEFAULT_SSID` and `WIFI_DEFAULT_PASSWORD` in `main/wifi_app.h`.
+2. **Bump firmware version before OTA uploads:** Update `#define CLAVDA_FIRMWARE_VERSION` at the top of `main/main.c`.
+3. **Build & Flash over USB** (from an ESP-IDF Command Prompt / PowerShell):
+   ```cmd
+   cd /d E:\Thivanka\EMS\Firmware\ESP32\EMS_t1
+   idf.py build
+   idf.py flash monitor
+   ```
+   *(Press `Ctrl+]` to exit the serial monitor.)*

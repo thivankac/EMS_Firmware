@@ -1,0 +1,35 @@
+dependencies:
+  bblanchon/arduinojson:
+    component_hash: 5e6aff2bc5bc988b36c8e90c01e637495ee895ad3af93911860c21ec6da79b6a
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 7.4.3
+  clavdaota:
+    component_hash: 82fce1330f2d1aafc93a502bfa87bdf6a99756fb5acd5f854ef3b657a6cadaf0
+    dependencies:
+    - name: idf
+      version: '>=4.4'
+    - name: bblanchon/arduinojson
+      version: ^7.0.0
+    source:
+      git: https://github.com/victusx/ClavdaOTA-Release.git
+      path: .
+      type: git
+    targets:
+    - esp32
+    - esp32s2
+    - esp32s3
+    - esp32c3
+    - esp32c6
+    version: 62a42d10744c0c70ac32299278f7ff8838f18f1d
+  idf:
+    source:
+      type: idf
+    version: 6.1.1
+direct_dependencies:
+- clavdaota
+manifest_hash: d04e87f806cf81831b7314004a171c1d09b459878ec7ec81e2c3949ae2ef7417
+target: esp32s3
+version: 3.0.0

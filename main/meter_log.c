@@ -1,3 +1,8 @@
+/**
+ * @file meter_log.c
+ * @brief SPIFFS CSV logger (/spiffs/meter.csv with 1.5 MB rotation to meter_prev.csv)
+ *        and 400-day persistent daily energy rollup (/spiffs/energy_daily.csv).
+ */
 #include "meter_log.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
@@ -6,26 +11,169 @@
 #include "freertos/task.h"
 #include <ClavdaOTA.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define LOG_FILE_PATH   "/spiffs/meter.csv"
-#define LOG_MAX_BYTES   (5UL * 1024UL * 1024UL) /* Cap at 5 MB inside 7 MB SPIFFS */
+#define LOG_BAK_PATH    "/spiffs/meter_prev.csv"
+#define LOG_MAX_BYTES   (1536UL * 1024UL) /* 1.5 MB active + 1.5 MB prev = 3 MB max inside SPIFFS */
 
 static const char *TAG = "meter_log";
 
 static const char *CSV_HEADER =
-    "uptime_s,va,vb,vc,ia,ib,ic,p_w,e_kwh,hz,pf\n";
+    "Timestamp,Uptime_s,Va_V,Vb_V,Vc_V,Ia_A,Ib_A,Ic_A,Power_W,Energy_kWh,Freq_Hz,PF\n";
 
 static SemaphoreHandle_t s_lock;
 static bool     s_mounted = false;
 static bool     s_enabled = true;
 static uint32_t s_rows_written = 0;
 
+/* Persistent daily energy rollup state (YYYY-MM-DD,start_kwh,end_kwh,peak_w) */
+#define ENERGY_MAX_DAYS 400
+static char     s_day_date[12] = {0};
+static float    s_day_start_kwh = 0.0f;
+static float    s_day_end_kwh   = 0.0f;
+static uint32_t s_day_peak_w    = 0;
+static uint32_t s_day_last_flush_s = 0;
+
+static void flush_daily_energy_locked(void)
+{
+    if (s_day_date[0] == '\0') return;
+
+    typedef struct {
+        char date[12];
+        float start_kwh;
+        float end_kwh;
+        uint32_t peak_w;
+    } day_rec_t;
+
+    day_rec_t *recs = (day_rec_t *)calloc(ENERGY_MAX_DAYS, sizeof(day_rec_t));
+    if (!recs) return;
+
+    int count = 0;
+    bool updated = false;
+    FILE *f = fopen(ENERGY_DAILY_CSV_PATH, "r");
+    if (f) {
+        char line[96];
+        while (fgets(line, sizeof(line), f)) {
+            char d[12] = {0};
+            float sk = 0, ek = 0;
+            unsigned long pw = 0;
+            if (sscanf(line, "%11[^,],%f,%f,%lu", d, &sk, &ek, &pw) == 4 && strlen(d) == 10) {
+                if (strcmp(d, s_day_date) == 0) {
+                    sk = s_day_start_kwh;
+                    ek = s_day_end_kwh;
+                    pw = (unsigned long)s_day_peak_w;
+                    updated = true;
+                }
+                if (count < ENERGY_MAX_DAYS) {
+                    strncpy(recs[count].date, d, sizeof(recs[count].date) - 1);
+                    recs[count].start_kwh = sk;
+                    recs[count].end_kwh   = ek;
+                    recs[count].peak_w    = (uint32_t)pw;
+                    count++;
+                }
+            }
+        }
+        fclose(f);
+    }
+
+    if (!updated) {
+        if (count >= ENERGY_MAX_DAYS) {
+            memmove(&recs[0], &recs[1], (ENERGY_MAX_DAYS - 1) * sizeof(day_rec_t));
+            count = ENERGY_MAX_DAYS - 1;
+        }
+        strncpy(recs[count].date, s_day_date, sizeof(recs[count].date) - 1);
+        recs[count].start_kwh = s_day_start_kwh;
+        recs[count].end_kwh   = s_day_end_kwh;
+        recs[count].peak_w    = s_day_peak_w;
+        count++;
+    }
+
+    FILE *out = fopen(ENERGY_DAILY_CSV_PATH, "w");
+    if (out) {
+        fputs("Date,Start_kWh,End_kWh,Peak_W\n", out);
+        for (int i = 0; i < count; i++) {
+            fprintf(out, "%s,%.2f,%.2f,%lu\n",
+                    recs[i].date, recs[i].start_kwh, recs[i].end_kwh,
+                    (unsigned long)recs[i].peak_w);
+        }
+        fclose(out);
+    }
+    free(recs);
+}
+
+static void update_daily_energy_locked(uint32_t uptime_s, const char *today, const energy_meter_snapshot_t *jsy)
+{
+    if (!today || strlen(today) != 10) return;
+
+    if (strcmp(s_day_date, today) != 0) {
+        /* Flush previous day before switching */
+        if (s_day_date[0] != '\0') {
+            flush_daily_energy_locked();
+        }
+        strncpy(s_day_date, today, sizeof(s_day_date) - 1);
+        s_day_date[sizeof(s_day_date) - 1] = '\0';
+        s_day_start_kwh = jsy->data.total_energy_kwh;
+        s_day_end_kwh   = jsy->data.total_energy_kwh;
+        s_day_peak_w    = jsy->data.total_active_power_w;
+
+        /* Restore today's existing start_kwh/peak_w if we rebooted today */
+        FILE *f = fopen(ENERGY_DAILY_CSV_PATH, "r");
+        if (f) {
+            char line[96];
+            while (fgets(line, sizeof(line), f)) {
+                char d[12] = {0};
+                float sk = 0, ek = 0;
+                unsigned long pw = 0;
+                if (sscanf(line, "%11[^,],%f,%f,%lu", d, &sk, &ek, &pw) == 4 &&
+                    strcmp(d, today) == 0) {
+                    if (jsy->data.total_energy_kwh >= sk) {
+                        s_day_start_kwh = sk;
+                    }
+                    if ((uint32_t)pw > s_day_peak_w) {
+                        s_day_peak_w = (uint32_t)pw;
+                    }
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        flush_daily_energy_locked();
+        s_day_last_flush_s = uptime_s;
+        return;
+    }
+
+    if (jsy->data.total_energy_kwh < s_day_start_kwh) {
+        s_day_start_kwh = jsy->data.total_energy_kwh;
+    }
+    s_day_end_kwh = jsy->data.total_energy_kwh;
+    if (jsy->data.total_active_power_w > s_day_peak_w) {
+        s_day_peak_w = jsy->data.total_active_power_w;
+    }
+
+    if (uptime_s - s_day_last_flush_s >= 60U) {
+        flush_daily_energy_locked();
+        s_day_last_flush_s = uptime_s;
+    }
+}
+
 static esp_err_t write_header_if_empty(void)
 {
     struct stat st;
     if (stat(LOG_FILE_PATH, &st) == 0 && st.st_size > 0) {
-        return ESP_OK;
+        FILE *chk = fopen(LOG_FILE_PATH, "r");
+        if (chk) {
+            char hdr[64] = {0};
+            bool has_ts = (fgets(hdr, sizeof(hdr), chk) && strncmp(hdr, "Timestamp,", 10) == 0);
+            fclose(chk);
+            if (has_ts) {
+                return ESP_OK;
+            }
+            /* Old header schema: recreate with new header */
+            remove(LOG_FILE_PATH);
+        }
     }
     FILE *f = fopen(LOG_FILE_PATH, "w");
     if (!f) {
@@ -50,7 +198,7 @@ esp_err_t meter_log_init(void)
     esp_vfs_spiffs_conf_t conf = {
         .base_path              = "/spiffs",
         .partition_label        = "storage",
-        .max_files              = 4,
+        .max_files              = 6,
         .format_if_mount_failed = true,
     };
 
@@ -90,16 +238,29 @@ void meter_log_append(uint32_t uptime_s, const energy_meter_snapshot_t *jsy)
 
     struct stat st;
     if (stat(LOG_FILE_PATH, &st) == 0 && (size_t)st.st_size >= LOG_MAX_BYTES) {
-        s_enabled = false;
-        xSemaphoreGive(s_lock);
-        ESP_LOGW(TAG, "CSV log reached %lu bytes cap, logging paused", (unsigned long)LOG_MAX_BYTES);
-        return;
+        remove(LOG_BAK_PATH);
+        rename(LOG_FILE_PATH, LOG_BAK_PATH);
+        write_header_if_empty();
+        ESP_LOGI(TAG, "CSV rotated at %lu bytes -> meter_prev.csv", (unsigned long)LOG_MAX_BYTES);
     }
+
+    time_t now = time(NULL);
+    struct tm tm_info;
+    localtime_r(&now, &tm_info);
+    bool synced = (tm_info.tm_year + 1900 >= 2024);
 
     FILE *f = fopen(LOG_FILE_PATH, "a");
     if (f) {
+        char ts[24];
+        if (synced) {
+            strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
+        } else {
+            snprintf(ts, sizeof(ts), "up %lus", (unsigned long)uptime_s);
+        }
+
         fprintf(f,
-                "%lu,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f,%lu,%.2f,%.2f,%.2f\n",
+                "%s,%lu,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f,%lu,%.2f,%.2f,%.2f\n",
+                ts,
                 (unsigned long)uptime_s,
                 jsy->data.voltage_a,
                 jsy->data.voltage_b,
@@ -113,6 +274,12 @@ void meter_log_append(uint32_t uptime_s, const energy_meter_snapshot_t *jsy)
                 jsy->data.power_factor_total);
         fclose(f);
         s_rows_written++;
+    }
+
+    if (synced) {
+        char today[12];
+        strftime(today, sizeof(today), "%Y-%m-%d", &tm_info);
+        update_daily_energy_locked(uptime_s, today, jsy);
     }
 
     xSemaphoreGive(s_lock);
@@ -134,36 +301,6 @@ void meter_log_get_stats(size_t *out_bytes, uint32_t *out_rows)
     if (out_rows)  *out_rows  = rows;
 }
 
-void meter_log_dump_csv(void)
-{
-    if (!s_mounted) {
-        clavda_serial_printf("CSV storage not mounted\n");
-        return;
-    }
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    FILE *f = fopen(LOG_FILE_PATH, "r");
-    if (!f) {
-        xSemaphoreGive(s_lock);
-        clavda_serial_printf("No CSV file found\n");
-        return;
-    }
-
-    clavda_serial_printf("--- BEGIN meter.csv ---\n");
-    char line[256];
-    int count = 0;
-    while (fgets(line, sizeof(line), f) != NULL) {
-        clavda_serial_printf("%s", line);
-        if ((++count % 8) == 0) {
-            clavda_loop();
-            vTaskDelay(pdMS_TO_TICKS(30));
-        }
-    }
-    fclose(f);
-    clavda_serial_printf("--- END meter.csv ---\n");
-    xSemaphoreGive(s_lock);
-}
-
 esp_err_t meter_log_clear(void)
 {
     if (!s_mounted) {
@@ -171,8 +308,92 @@ esp_err_t meter_log_clear(void)
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     remove(LOG_FILE_PATH);
+    remove(LOG_BAK_PATH);
     s_rows_written = 0;
     esp_err_t err = write_header_if_empty();
     xSemaphoreGive(s_lock);
     return err;
+}
+
+void meter_log_get_energy_totals(float *out_today, float *out_week,
+                                 float *out_month, float *out_year,
+                                 energy_day_summary_t *out_days,
+                                 size_t max_days, size_t *out_day_count)
+{
+    float s_td = 0.0f, s_wk = 0.0f, s_mo = 0.0f, s_yr = 0.0f;
+    size_t ring_cnt = 0;
+    if (out_day_count) *out_day_count = 0;
+    if (!s_mounted) goto done;
+
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char td_str[12] = {0}, wk_str[12] = {0}, mo_str[8] = {0}, yr_str[6] = {0};
+    if (tm_now.tm_year + 1900 >= 2024) {
+        strftime(td_str, sizeof(td_str), "%Y-%m-%d", &tm_now);
+        strftime(wk_str, sizeof(wk_str), "%G-W%V", &tm_now);
+        strftime(mo_str, sizeof(mo_str), "%Y-%m", &tm_now);
+        strftime(yr_str, sizeof(yr_str), "%Y", &tm_now);
+    }
+
+    energy_day_summary_t *ring = (out_days && max_days > 0)
+        ? (energy_day_summary_t *)calloc(max_days, sizeof(energy_day_summary_t))
+        : NULL;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    FILE *f = fopen(ENERGY_DAILY_CSV_PATH, "r");
+    if (f) {
+        char line[96];
+        while (fgets(line, sizeof(line), f)) {
+            char d[12] = {0};
+            float sk = 0.0f, ek = 0.0f;
+            unsigned long pw = 0;
+            if (sscanf(line, "%11[^,],%f,%f,%lu", d, &sk, &ek, &pw) == 4 && strlen(d) == 10) {
+                float kwh = (ek > sk) ? (ek - sk) : 0.0f;
+                if (td_str[0] != '\0') {
+                    if (strcmp(d, td_str) == 0) s_td += kwh;
+                    if (strncmp(d, mo_str, 7) == 0) s_mo += kwh;
+                    if (strncmp(d, yr_str, 4) == 0) s_yr += kwh;
+                    struct tm tm_d = {0};
+                    int y = 0, m = 0, day = 0;
+                    if (sscanf(d, "%d-%d-%d", &y, &m, &day) == 3) {
+                        tm_d.tm_year = y - 1900;
+                        tm_d.tm_mon  = m - 1;
+                        tm_d.tm_mday = day;
+                        tm_d.tm_hour = 12;
+                        mktime(&tm_d);
+                        char dwk[12] = {0};
+                        strftime(dwk, sizeof(dwk), "%G-W%V", &tm_d);
+                        if (strcmp(dwk, wk_str) == 0) s_wk += kwh;
+                    }
+                }
+                if (ring) {
+                    size_t idx = ring_cnt % max_days;
+                    strncpy(ring[idx].date, d, sizeof(ring[idx].date) - 1);
+                    ring[idx].date[sizeof(ring[idx].date) - 1] = '\0';
+                    ring[idx].kwh = kwh;
+                    ring[idx].peak_w = (uint32_t)pw;
+                    ring_cnt++;
+                }
+            }
+        }
+        fclose(f);
+    }
+    xSemaphoreGive(s_lock);
+
+    if (ring) {
+        size_t n = ring_cnt < max_days ? ring_cnt : max_days;
+        size_t start = ring_cnt > max_days ? (ring_cnt - max_days) : 0;
+        for (size_t i = 0; i < n; i++) {
+            out_days[i] = ring[(start + i) % max_days];
+        }
+        if (out_day_count) *out_day_count = n;
+        free(ring);
+    }
+
+done:
+    if (out_today) *out_today = s_td;
+    if (out_week)  *out_week  = s_wk;
+    if (out_month) *out_month = s_mo;
+    if (out_year)  *out_year  = s_yr;
 }

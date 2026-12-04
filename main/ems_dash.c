@@ -1,16 +1,34 @@
 #include "ems_dash.h"
+#include "app_config.h"
+#include "log_manager.h"
+#include "meter_log.h"
 #include "board.h"
 #include "battery.h"
 #include "energy_meter.h"
 #include <ClavdaOTA.h>
 
+extern bool ems_is_eco_mode(void);
+
 /* Status & summary */
+static clavda_widget_t *w_location;
+static clavda_widget_t *w_power_mode;
+static clavda_widget_t *w_last_event;
 static clavda_widget_t *w_grid_status;
 static clavda_widget_t *w_total_power;
 static clavda_widget_t *w_power_history;
 static clavda_widget_t *w_total_energy;
+static clavda_widget_t *w_energy_today;
+static clavda_widget_t *w_energy_week;
+static clavda_widget_t *w_energy_month;
+static clavda_widget_t *w_energy_year;
+static clavda_widget_t *w_energy_chart;
 static clavda_widget_t *w_frequency;
 static clavda_widget_t *w_power_factor;
+
+/* Static buffers kept alive for clavda_widget_set_series() */
+static char        s_bar_lbl_buf[14][6];
+static const char *s_bar_lbl_ptrs[14];
+static float       s_bar_vals[14];
 
 /* 3-phase voltages & currents */
 static clavda_widget_t *w_va;
@@ -36,6 +54,7 @@ static void on_relay1_change(clavda_widget_t *widget, const clavda_input_t *in, 
     (void)user;
     bool on = clavda_input_as_bool(in);
     board_relay_set(BOARD_RELAY_1, on);
+    log_mgr_event(LOG_LVL_INFO, "DASH", "RLY1 -> %s", on ? "ON" : "OFF");
     clavda_serial_printf("Dashboard: RLY1 -> %s\n", on ? "ON" : "OFF");
 }
 
@@ -45,6 +64,7 @@ static void on_relay2_change(clavda_widget_t *widget, const clavda_input_t *in, 
     (void)user;
     bool on = clavda_input_as_bool(in);
     board_relay_set(BOARD_RELAY_2, on);
+    log_mgr_event(LOG_LVL_INFO, "DASH", "RLY2 -> %s", on ? "ON" : "OFF");
     clavda_serial_printf("Dashboard: RLY2 -> %s\n", on ? "ON" : "OFF");
 }
 
@@ -53,6 +73,7 @@ static void on_beep_change(clavda_widget_t *widget, const clavda_input_t *in, vo
     (void)user;
     if (clavda_input_as_bool(in)) {
         board_beep(100);
+        log_mgr_event(LOG_LVL_INFO, "BUZZ", "Buzzer beep (Dashboard)");
         clavda_serial_printf("Dashboard: Beep!\n");
         clavda_widget_set_bool(widget, false);
     }
@@ -71,10 +92,18 @@ static ClavdaLevel bat_level(battery_state_t st)
 
 void ems_dash_init(void)
 {
+    w_location      = clavda_widget_create("device_location");
+    w_power_mode    = clavda_widget_create("power_mode");
+    w_last_event    = clavda_widget_create("last_event");
     w_grid_status   = clavda_widget_create("grid_status");
     w_total_power   = clavda_widget_create("total_power");
     w_power_history = clavda_widget_create("power_history");
     w_total_energy  = clavda_widget_create("total_energy");
+    w_energy_today  = clavda_widget_create("energy_today");
+    w_energy_week   = clavda_widget_create("energy_week");
+    w_energy_month  = clavda_widget_create("energy_month");
+    w_energy_year   = clavda_widget_create("energy_year");
+    w_energy_chart  = clavda_widget_create("energy_daily_chart");
     w_frequency     = clavda_widget_create("frequency");
     w_power_factor  = clavda_widget_create("power_factor");
 
@@ -97,6 +126,11 @@ void ems_dash_init(void)
     clavda_widget_on_change(w_relay_2,  on_relay2_change, NULL);
     clavda_widget_on_change(w_beep_btn, on_beep_change,   NULL);
 
+    app_config_t cfg;
+    app_config_get(&cfg);
+    clavda_widget_set_status(w_location,    cfg.location, CLAVDA_INFO);
+    clavda_widget_set_status(w_power_mode,  "Normal", CLAVDA_SUCCESS);
+    clavda_widget_set_status(w_last_event,  "Booting...", CLAVDA_INFO);
     clavda_widget_set_status(w_grid_status, "Starting", CLAVDA_INFO);
     clavda_widget_set_bool(w_relay_1,  board_relay_get(BOARD_RELAY_1));
     clavda_widget_set_bool(w_relay_2,  board_relay_get(BOARD_RELAY_2));
@@ -105,6 +139,42 @@ void ems_dash_init(void)
 
 void ems_dash_update(void)
 {
+    app_config_t cfg;
+    app_config_get(&cfg);
+    clavda_widget_set_status(w_location, cfg.location, CLAVDA_INFO);
+    clavda_widget_set_status(w_power_mode,
+                             ems_is_eco_mode() ? "Eco Mode" : "Normal",
+                             ems_is_eco_mode() ? CLAVDA_WARNING : CLAVDA_SUCCESS);
+
+    char ev_txt[96];
+    log_lvl_t ev_lvl = LOG_LVL_INFO;
+    if (log_mgr_get_last_event(ev_txt, sizeof(ev_txt), &ev_lvl)) {
+        ClavdaLevel cl = (ev_lvl == LOG_LVL_ERR) ? CLAVDA_DANGER :
+                         (ev_lvl == LOG_LVL_WARN) ? CLAVDA_WARNING : CLAVDA_INFO;
+        clavda_widget_set_status(w_last_event, ev_txt, cl);
+    }
+
+    static uint8_t s_en_div = 0;
+    if ((s_en_div++ % 15U) == 0U) {
+        float e_td = 0, e_wk = 0, e_mo = 0, e_yr = 0;
+        energy_day_summary_t days[14];
+        size_t cnt = 0;
+        meter_log_get_energy_totals(&e_td, &e_wk, &e_mo, &e_yr, days, 14, &cnt);
+        clavda_widget_set_float(w_energy_today, e_td);
+        clavda_widget_set_float(w_energy_week,  e_wk);
+        clavda_widget_set_float(w_energy_month, e_mo);
+        clavda_widget_set_float(w_energy_year,  e_yr);
+        if (cnt > 0) {
+            for (size_t i = 0; i < cnt; i++) {
+                /* Label as MM-DD from YYYY-MM-DD */
+                snprintf(s_bar_lbl_buf[i], sizeof(s_bar_lbl_buf[i]), "%.5s", days[i].date + 5);
+                s_bar_lbl_ptrs[i] = s_bar_lbl_buf[i];
+                s_bar_vals[i] = days[i].kwh;
+            }
+            clavda_widget_set_series(w_energy_chart, s_bar_lbl_ptrs, s_bar_vals, cnt);
+        }
+    }
+
     energy_meter_snapshot_t s;
     if (energy_meter_get(&s) && s.valid) {
         clavda_widget_set_status(w_grid_status,

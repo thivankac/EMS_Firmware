@@ -1,4 +1,5 @@
 #include "wifi_app.h"
+#include "log_manager.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -17,13 +18,18 @@
 #define NVS_NAMESPACE        "ems_cfg"
 #define NVS_KEY_SSID         "wifi_ssid"
 #define NVS_KEY_PASS         "wifi_pass"
-#define PORTAL_FALLBACK_MS   20000
+#define PORTAL_FALLBACK_MS   120000 /* Wait 2 min for router to boot after outage */
+#define STA_RETRY_PERIOD_MS  15000  /* Retry STA every 15s even while AP is active */
+#define WIFI_FALLBACK_RETRIES 5
 
 static const char *TAG = "wifi_app";
 
 static bool           s_initialized = false;
 static bool           s_connecting = false;
 static bool           s_portal_active = false;
+static bool           s_using_default = false;
+static char           s_nvs_ssid[33] = {0};
+static char           s_nvs_pass[65] = {0};
 static char           s_ssid[33] = {0};
 static char           s_pass[65] = {0};
 static char           s_ap_ssid[24] = "EMS-Setup";
@@ -38,21 +44,28 @@ static TaskHandle_t   s_watchdog_task = NULL;
 static void load_credentials_from_nvs(void)
 {
     nvs_handle_t h;
+    s_nvs_ssid[0] = '\0';
+    s_nvs_pass[0] = '\0';
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
-        size_t slen = sizeof(s_ssid);
-        size_t plen = sizeof(s_pass);
-        if (nvs_get_str(h, NVS_KEY_SSID, s_ssid, &slen) != ESP_OK) {
-            s_ssid[0] = '\0';
+        size_t slen = sizeof(s_nvs_ssid);
+        size_t plen = sizeof(s_nvs_pass);
+        if (nvs_get_str(h, NVS_KEY_SSID, s_nvs_ssid, &slen) != ESP_OK) {
+            s_nvs_ssid[0] = '\0';
         }
-        if (nvs_get_str(h, NVS_KEY_PASS, s_pass, &plen) != ESP_OK) {
-            s_pass[0] = '\0';
+        if (nvs_get_str(h, NVS_KEY_PASS, s_nvs_pass, &plen) != ESP_OK) {
+            s_nvs_pass[0] = '\0';
         }
         nvs_close(h);
     }
 
-    if (s_ssid[0] == '\0' && WIFI_DEFAULT_SSID[0] != '\0') {
+    if (s_nvs_ssid[0] != '\0') {
+        strncpy(s_ssid, s_nvs_ssid, sizeof(s_ssid) - 1);
+        strncpy(s_pass, s_nvs_pass, sizeof(s_pass) - 1);
+        s_using_default = false;
+    } else if (WIFI_DEFAULT_SSID[0] != '\0') {
         strncpy(s_ssid, WIFI_DEFAULT_SSID, sizeof(s_ssid) - 1);
         strncpy(s_pass, WIFI_DEFAULT_PASSWORD, sizeof(s_pass) - 1);
+        s_using_default = true;
     }
 }
 
@@ -268,7 +281,36 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         if (s_ssid[0] != '\0') {
             s_connecting = true;
             s_retry_count++;
-            ESP_LOGW(TAG, "Wi-Fi disconnected. Reconnect attempt #%lu...", (unsigned long)s_retry_count);
+            ESP_LOGW(TAG, "Wi-Fi \"%s\" disconnected (attempt %lu/%d)...",
+                     s_ssid, (unsigned long)s_retry_count, WIFI_FALLBACK_RETRIES);
+
+            if (s_retry_count >= WIFI_FALLBACK_RETRIES) {
+                if (!s_using_default && WIFI_DEFAULT_SSID[0] != '\0' &&
+                    strcmp(s_ssid, WIFI_DEFAULT_SSID) != 0) {
+                    ESP_LOGW(TAG, "Falling back to default Wi-Fi \"%s\"", WIFI_DEFAULT_SSID);
+                    log_mgr_event(LOG_LVL_WARN, "WIFI", "Saved Wi-Fi lost, falling back to \"%s\"",
+                                  WIFI_DEFAULT_SSID);
+                    strncpy(s_ssid, WIFI_DEFAULT_SSID, sizeof(s_ssid) - 1);
+                    s_ssid[sizeof(s_ssid) - 1] = '\0';
+                    strncpy(s_pass, WIFI_DEFAULT_PASSWORD, sizeof(s_pass) - 1);
+                    s_pass[sizeof(s_pass) - 1] = '\0';
+                    s_using_default = true;
+                    s_retry_count = 0;
+                    apply_sta_config_and_connect();
+                    return;
+                } else if (s_using_default && s_nvs_ssid[0] != '\0' &&
+                           strcmp(s_nvs_ssid, WIFI_DEFAULT_SSID) != 0) {
+                    ESP_LOGW(TAG, "Retrying saved Wi-Fi \"%s\"", s_nvs_ssid);
+                    strncpy(s_ssid, s_nvs_ssid, sizeof(s_ssid) - 1);
+                    s_ssid[sizeof(s_ssid) - 1] = '\0';
+                    strncpy(s_pass, s_nvs_pass, sizeof(s_pass) - 1);
+                    s_pass[sizeof(s_pass) - 1] = '\0';
+                    s_using_default = false;
+                    s_retry_count = 0;
+                    apply_sta_config_and_connect();
+                    return;
+                }
+            }
             esp_wifi_connect();
         } else {
             s_connecting = false;
@@ -279,6 +321,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         s_connecting = false;
         s_retry_count = 0;
         ESP_LOGI(TAG, "Wi-Fi Connected! IP: %s (RSSI: %d dBm)", s_ip_str, wifi_app_get_rssi());
+        log_mgr_event(LOG_LVL_INFO, "WIFI", "Connected to \"%s\" (%s)", s_ssid, s_ip_str);
     }
 }
 
@@ -294,20 +337,24 @@ static void portal_watchdog_task(void *arg)
             disconnected_ms = 0;
             if (s_portal_active) {
                 connected_grace_ms += 1000;
-                /* Give the user's browser 15s to finish loading the confirmation page */
-                if (connected_grace_ms >= 15000) {
+                /* Give the user 180s to connect and submit the form */
+                if (connected_grace_ms >= 180000) {
                     wifi_app_stop_portal();
                     connected_grace_ms = 0;
                 }
             }
         } else {
             connected_grace_ms = 0;
+            disconnected_ms += 1000;
             if (!s_portal_active) {
-                disconnected_ms += 1000;
                 if (s_ssid[0] == '\0' || disconnected_ms >= PORTAL_FALLBACK_MS) {
                     ESP_LOGW(TAG, "Starting Setup AP fallback (%s)", s_ap_ssid);
                     wifi_app_start_portal();
                 }
+            }
+            /* Keep retrying STA every 15s (even in AP+STA mode) so slow-booting routers auto-reconnect */
+            if (s_ssid[0] != '\0' && (disconnected_ms % STA_RETRY_PERIOD_MS) == 0) {
+                esp_wifi_connect();
             }
         }
     }
@@ -382,10 +429,17 @@ esp_err_t wifi_app_set_credentials(const char *ssid, const char *password)
         return ESP_ERR_INVALID_ARG;
     }
 
-    strncpy(s_ssid, ssid, sizeof(s_ssid) - 1);
+    strncpy(s_nvs_ssid, ssid, sizeof(s_nvs_ssid) - 1);
+    s_nvs_ssid[sizeof(s_nvs_ssid) - 1] = '\0';
+    strncpy(s_nvs_pass, password ? password : "", sizeof(s_nvs_pass) - 1);
+    s_nvs_pass[sizeof(s_nvs_pass) - 1] = '\0';
+
+    strncpy(s_ssid, s_nvs_ssid, sizeof(s_ssid) - 1);
     s_ssid[sizeof(s_ssid) - 1] = '\0';
-    strncpy(s_pass, password ? password : "", sizeof(s_pass) - 1);
+    strncpy(s_pass, s_nvs_pass, sizeof(s_pass) - 1);
     s_pass[sizeof(s_pass) - 1] = '\0';
+    s_using_default = false;
+    s_retry_count = 0;
 
     esp_err_t err = save_credentials_to_nvs(s_ssid, s_pass);
     if (err != ESP_OK) {
@@ -447,6 +501,11 @@ bool wifi_app_is_connected(void)
     if (netif == NULL) return false;
     esp_netif_ip_info_t ip_info;
     return (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0);
+}
+
+const char *wifi_app_get_ssid(void)
+{
+    return (s_ssid[0] != '\0') ? s_ssid : "(none)";
 }
 
 const char *wifi_app_get_ip_str(void)

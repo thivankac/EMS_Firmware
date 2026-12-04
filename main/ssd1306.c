@@ -340,6 +340,13 @@ void ssd1306_draw_rect(int x, int y, int w, int h, bool fill, bool on)
     }
 }
 
+void ssd1306_set_power(bool on)
+{
+    if (s_dev == NULL) return;
+    uint8_t cmd[2] = { 0x00, (uint8_t)(on ? 0xAF : 0xAE) };
+    i2c_master_transmit(s_dev, cmd, sizeof(cmd), 50);
+}
+
 esp_err_t ssd1306_update(void)
 {
     if (s_dev == NULL) return ESP_ERR_INVALID_STATE;

@@ -8,7 +8,7 @@ Firmware for the **EV Charging Hub Energy Management System (EMS)** running on t
 1. **Measures 3-Phase AC Grid Power & Energy:** Reads phase voltages (`Va`, `Vb`, `Vc`), currents (`Ia`, `Ib`, `Ic`), frequency (`Hz`), total active power (`W`), power factor (`PF`), and cumulative energy (`kWh`) from the onboard `JSY-MK-333G` meter module.
 2. **Monitors 18650 Backup Battery:** Reads battery voltage via ADC and charger status pins (`TP5400`) to calculate State of Charge (`SoC %`) and charging state (`Charging`, `Full`, `Discharging`).
 3. **Drives the Local OLED Display:** Shows 3 pages on a portrait `64x128` SSD1306 OLED screen; pressing button **K1** cycles through pages with a short buzzer beep.
-4. **Connects to Wi-Fi & Clavda:** Joins Wi-Fi and connects to Clavda for live dashboard telemetry/controls, remote Serial Monitor CLI commands (`help`, `status`, `meter`, `bat`, `log`, `relay`, `rail`, etc.), and Over-The-Air (OTA) firmware updates.
+4. **Connects to Wi-Fi & Clavda:** Loads Wi-Fi credentials from NVS (with automatic fallback to `WIFI_DEFAULT_SSID` and a built-in `http://192.168.4.1` SoftAP setup portal), provides live Clavda dashboard telemetry/controls, remote Serial Monitor CLI commands, and Over-The-Air (OTA) firmware updates.
 5. **Logs Readings to Flash (SPIFFS):** Saves 3-phase meter readings every 5 seconds to `/spiffs/meter.csv` for graphing/export (`log dump`).
 6. **RS-485 Driver Ready:** Initializes `UART_NUM_2` and the `5VDC_CAN/485` rail for RS-485 communication (`rs485 <text>` CLI or future EV charger Modbus RTU).
 
@@ -33,11 +33,11 @@ EMS_t1/
     ├── em_port.h / .c          # UART1 low-level send/receive used by energy_meter
     ├── battery.h / .c          # ADC1 voltage divider reading, SoC table, TP5400 charger pins
     ├── ssd1306.h / .c          # I2C OLED driver with 90-degree portrait rotation & drawing API
-    ├── wifi_app.h / .c         # Wi-Fi SSID/password defaults & live IP/RSSI status helpers
+    ├── wifi_app.h / .c         # NVS Wi-Fi storage, default fallback, and http://192.168.4.1 Setup AP portal
     ├── rs485_port.h / .c       # UART2 RS-485 driver (auto hardware direction via SN65HVD11HD)
     ├── meter_log.h / .c        # SPIFFS CSV logger (/spiffs/meter.csv) and dump/clear helpers
     ├── ems_dash.h / .c         # Clavda Dashboard widgets & relay/buzzer control callbacks
-    └── clavda_device.h         # Device credentials & CA certificates for Clavda (keep secret)
+    └── clavda_EMS-ESP32-01.h   # Device credentials & CA certificates for Clavda (keep secret)
 ```
 
 ---
@@ -65,18 +65,19 @@ EMS_t1/
 ESP-IDF runs **FreeRTOS**, which lets multiple loops ("tasks") run concurrently:
 
 1. **`app_main()` (`main.c`):**
-   * Initializes board GPIOs (`board_init`), battery ADC (`battery_init`), RS-485 (`rs485_port_init(9600)`), and SPIFFS CSV logger (`meter_log_init`).
-   * Registers Clavda dashboard widgets (`ems_dash_init`), then starts Wi-Fi (`clavda_wifi_begin`) and Clavda (`clavda_begin`).
-   * Spawns the background tasks below, then loops every **20 ms** calling `clavda_loop()`, updating the Clavda dashboard every **2 seconds** (`ems_dash_update`), and printing a structured report + appending a CSV row every **5 seconds**.
+   * Initializes board GPIOs (`board_init`), NVS settings (`app_config_init`), battery ADC (`battery_init`), RS-485 (`rs485_port_init(9600)`), SPIFFS CSV logger (`meter_log_init`), and 30-day event log manager (`log_manager_init`).
+   * Registers Clavda dashboard widgets (`ems_dash_init`), starts Wi-Fi (`wifi_app_init`), launches the local Web UI on port `8080` (`log_manager_start_web`), and connects to Clavda (`clavda_begin`).
+   * Spawns the background tasks below, then loops every **20 ms** calling `clavda_loop()`, updating the yellow Clavda Serial Monitor header every **5 seconds** when a monitor is open, pushing Clavda dashboard updates every **2 seconds** (`ems_dash_update`), appending a CSV row at the configured interval (`5 s` default), and checking fault thresholds & 2-stage outage low-power mode every **5 seconds** (Eco Mode after `eco_delay_s`, Deep Sleep below `sleep_soc` with automatic wake on `CHRG_N`/`STDBY_N` or timer).
 2. **`energy_meter_task` (`energy_meter.c`):**
    * Powers on `BOARD_RAIL_EM_3V3`, waits for the `JSY-MK-333G` meter ID (`0x0333`), then continuously reads registers `0x0100`–`0x0121`.
    * Stores the latest reading behind a mutex (`s_lock`) so other tasks can safely read it anytime via `energy_meter_get(&s)`.
 3. **`display_task` (`main.c`):**
-   * Polls **K1** every 50 ms for instant page switching and refreshes the OLED every 1 second across 3 pages:
+   * Polls **K1** every 50 ms: short press switches OLED pages; **hold ≥ 3 seconds** opens the `EMS-XXXX` Wi-Fi Setup AP (`http://192.168.4.1`) with a double-beep. Refreshes the OLED every 1 second across 3 pages:
      * **Page 1 (`EMS 3-PHASE`):** Grid/Wi-Fi status, frequency, `Va/Ia`, `Vb/Ib`, `Vc/Ic`, total power (`W`), and alternating `E (kWh)` / `PF`.
      * **Page 2 (`BATTERY 18650`):** SoC %, bar gauge, voltage, state, and `CHRG`/`STDBY` pins.
-     * **Page 3 (`SYS NETWORK`):** Wi-Fi status, RSSI, IP address, uptime, and meter poll counters.
+     * **Page 3 (`SYS NETWORK`):** Shows `Setup AP: EMS-XXXX` + `192.168.4.1` when the portal is active, or Wi-Fi status, RSSI, IP address, uptime, and meter poll counters.
 4. **`heartbeat_task` (`main.c`):** Blinks the status LED (100 ms ON, 900 ms OFF).
+5. **`portal_watchdog_task` (`wifi_app.c`):** Automatically starts the `EMS-XXXX` Setup AP if disconnected for 20 seconds, and stops it 120 seconds after STA connects. If a saved NVS Wi-Fi drops, `wifi_app` retries 5 times then alternates with `WIFI_DEFAULT_SSID`.
 
 ---
 
@@ -87,12 +88,16 @@ Open the device's Serial Monitor in Clavda and type any of these commands:
 | Command | Description |
 |---|---|
 | `help` | List all available commands |
-| `status` | Firmware version, uptime, free heap, reset reason, Wi-Fi IP/RSSI, OLED page |
+| `status` | Firmware version, uptime (`Xd XXh XXm XXs`), free heap, reset reason, Wi-Fi SSID/IP/RSSI, OLED page |
+| `report` | Print full EMS report (meter, battery, Wi-Fi) once on demand |
 | `meter` | 3-phase voltages, currents, power (`W`), energy (`kWh`), frequency, PF, poll stats |
 | `log` | Show CSV logging status (`ON`/`OFF`), row count, and `/spiffs/meter.csv` size |
 | `log start` / `log stop` | Start or pause CSV recording |
-| `log dump` | Stream `/spiffs/meter.csv` to the serial monitor for export/graphing |
 | `log clear` | Erase `/spiffs/meter.csv` and write a fresh header |
+| `logpipe [on\|off]` | Toggle continuous 5 s EMS report + ESP-IDF log streaming (OFF by default) |
+| `events [list\|YYYY-MM-DD\|err\|warn\|idf\|clear]` | View 30-day EMS event logs, list dates, or view/clear IDF debug logs |
+| `energy` | Print Today / Week / Month / Year `kWh` and last 7 days with Peak `W` |
+| `config` / `set <key> <val>` | View or remotely update NVS thresholds, `loc`, `phase`, `tariff`, sleep settings |
 | `bat` | Battery voltage, SoC %, charging state, `CHRG`/`STDBY` pins |
 | `relays` | Show `RLY1` and `RLY2` states |
 | `relay <1\|2> <on\|off>` | Turn `RLY1` or `RLY2` ON or OFF (e.g. `relay 1 on`) |
@@ -100,8 +105,32 @@ Open the device's Serial Monitor in Clavda and type any of these commands:
 | `rail <em\|can485\|pcie> <on\|off>` | Switch a power rail ON or OFF |
 | `rs485 <text>` | Transmit `<text>` over the RS-485 bus (`CN2`) |
 | `page <1\|2\|3>` | Remotely switch the OLED display page |
+| `wifi <ssid> <pass>` | Save new Wi-Fi credentials to NVS and reconnect immediately |
+| `wifi portal` | Start the `EMS-XXXX` Setup AP at `http://192.168.4.1` |
+| `clear` / `cls` | Clear the serial monitor and redraw the yellow status header |
 | `beep` | Sound the buzzer for 100 ms |
 | `reboot` | Perform a clean software restart |
+
+### Remote Threshold & Settings Keys (`set <key> <value>`)
+
+Run `config` to view current values, or `set <key> <value>` to save changes immediately to NVS (no reboot required):
+
+| Key | Example | Description |
+|---|---|---|
+| `ov` | `set ov 250` | Over-Voltage threshold in `V` (default `253.0`, clears at `-5 V`) |
+| `uv` | `set uv 195` | Under-Voltage threshold in `V` (default `195.0`, clears at `+7 V`) |
+| `oc` | `set oc 32` | Over-Current threshold in `A` (default `32.0`, clears at `-2 A`) |
+| `bat_low` | `set bat_low 20` | Low Battery warning `%` (default `20`) |
+| `bat_crit` | `set bat_crit 10` | Critical Battery error `%` (default `10`) |
+| `beep` | `set beep 1` | 3-beep alert on critical faults (`1` = ON, `0` = OFF) |
+| `eco_delay` | `set eco_delay 60` | Seconds without mains before Eco Mode (default `60`) |
+| `sleep_soc` | `set sleep_soc 25` | Battery `%` to enter Deep Sleep during outage (default `25`) |
+| `sleep_wake` | `set sleep_wake 300` | Deep Sleep backup timer wakeup in seconds (default `300`) |
+| `csv_int` | `set csv_int 5` | Meter CSV logging interval in seconds (default `5`) |
+| `phase` | `set phase 1` | Phase mode (`1` = 1-Phase, `3` = 3-Phase) |
+| `tariff` | `set tariff 30.00` | Energy cost per kWh (`0` to disable) |
+| `loc` | `set loc Main Panel` | Device location label (up to 31 chars) |
+| `tz` | `set tz IST-5:30` | POSIX timezone string for NTP clock |
 
 ---
 
@@ -111,10 +140,15 @@ Create widgets in the Clavda web console with these exact IDs (exit **Edit** mod
 
 | Widget ID | Type | Description |
 |---|---|---|
+| `device_location` | Status | Configurable site/location label from NVS (`Site-01` by default) |
+| `power_mode` | Status | `"Normal"` / `"Eco Mode"` |
+| `last_event` | Status | Most recent EMS fault or system event (color-coded) |
 | `grid_status` | Status | `"Mains OK"` / `"Mains LOST"` / `"Waiting Meter"` |
 | `total_power` | Value / Gauge | Total active power (`W`) |
 | `power_history` | Line chart | Total active power (`W`) sampled every 2 s |
 | `total_energy` | Value | Cumulative energy (`kWh`) |
+| `energy_today`, `energy_week`, `energy_month`, `energy_year` | Value | Daily, weekly, monthly, and annual energy (`kWh`) |
+| `energy_daily_chart` | Bar chart | Last 14 days of daily energy consumption (`kWh`) |
 | `frequency` | Value | Grid frequency (`Hz`) |
 | `power_factor` | Value | Total power factor |
 | `voltage_a`, `voltage_b`, `voltage_c` | Value | Phase A, B, C voltages (`V`) |
@@ -135,14 +169,34 @@ The 16 MB flash is divided as follows:
 * **`otadata` (8 KB):** Tracks which OTA app slot (`ota_0` or `ota_1`) to boot.
 * **`coredump` (64 KB):** Saves crash diagnostics if the firmware panics.
 * **`ota_0` & `ota_1` (4 MB each):** Dual app slots enabling safe Clavda OTA updates with automatic rollback.
-* **`storage` (7 MB):** SPIFFS partition storing `/spiffs/meter.csv` (capped at 5 MB).
+* **`storage` (7 MB):** SPIFFS partition storing 30-day daily event logs (`/spiffs/d_YYYY-MM-DD.log`), rotating meter CSV (`/spiffs/meter.csv` + `meter_prev.csv`, 1.5 MB each), 400-day daily energy totals (`/spiffs/energy_daily.csv`), and ESP-IDF error logs (`/spiffs/idf_err.log`).
 
 ---
 
-## 8. Building & Flashing
+## 7b. Local Web UI (`http://<device-ip>:8080`) & Outage Power Manager
 
-1. **Change Wi-Fi credentials (if needed):** Edit `WIFI_DEFAULT_SSID` and `WIFI_DEFAULT_PASSWORD` in `main/wifi_app.h`.
-2. **Bump firmware version before OTA uploads:** Update `#define CLAVDA_FIRMWARE_VERSION` at the top of `main/main.c`.
+Open `http://<device-ip>:8080` on the same LAN to access:
+* **Live Readings Bar:** Real-time Power (`W`), Voltages (`Va` or `Va/Vb/Vc`), Frequency/PF, Battery `%`, and Power Mode (`Normal` / `Eco`), updated in-place via **Auto-refresh (5s)**.
+* **EMS Events & Faults:** 30-day date-indexed log of Grid, Over/Under-Voltage, Over-Current, Battery, Meter Comm, Wi-Fi, Relay, Rail, and Buzzer events with severity filters and per-day downloads.
+* **Meter Readings (CSV):** Date-filterable table with full or per-date CSV export and Clear CSV.
+* **Energy & Charts:** Daily / Weekly / Monthly / Annual `kWh` + Peak `W` + optional Tariff cost, plus an interactive **Live Power & Phase Voltages** chart with hover/touch value markers.
+* **Settings (NVS):** Configure `1-Phase`/`3-Phase` mode, fault thresholds (with hysteresis: Over-V clears at `-5 V`, Under-V at `+7 V`, Over-I at `-2 A`), 3-beep critical fault alert, Eco Mode delay, Deep Sleep SoC/timer, Tariff, Timezone, Device Location, and optional **Admin PIN**.
+* **2-Stage Outage Low-Power Mode:** When mains is lost (`eco_delay_s`, default 60 s), unused rails & OLED turn off and Wi-Fi enters modem sleep; if battery drops below `sleep_soc` (default 25%), the ESP32-S3 enters **Deep Sleep** and wakes **immediately** via `PIN_CHRG_N`/`PIN_STDBY_N` when mains/charger power returns (or every `sleep_wake_s` seconds to poll).
+
+---
+
+## 8. End-User Wi-Fi Setup (No Code Changes)
+
+1. Hold **K1** for **3 seconds** (or wait 20 s if Wi-Fi is unreachable) to start the `EMS-XXXX` hotspot (shown on OLED Page 3).
+2. Connect a phone or laptop to `EMS-XXXX` and open `http://192.168.4.1`.
+3. Select the site's 2.4 GHz Wi-Fi network, enter the password, and click **Save & Connect**. Credentials are saved permanently in NVS.
+
+---
+
+## 9. Building & Flashing
+
+1. **Change default fallback Wi-Fi (optional):** Edit `WIFI_DEFAULT_SSID` and `WIFI_DEFAULT_PASSWORD` in `main/wifi_app.h` (set to `""` to boot unprovisioned units straight into Setup AP mode).
+2. **Bump firmware version before OTA uploads:** Update `#define CLAVDA_FIRMWARE_VERSION` at the top of `main/main.c`. After building, the OTA binary is at **`build/EMS_t1.bin`**.
 3. **Build & Flash over USB** (from an ESP-IDF Command Prompt / PowerShell):
    ```cmd
    cd /d E:\Thivanka\EMS\Firmware\ESP32\EMS_t1

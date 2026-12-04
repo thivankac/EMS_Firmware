@@ -49,6 +49,11 @@ const char *wifi_app_get_ap_ssid(void);
 bool wifi_app_is_connected(void);
 
 /**
+ * @brief Get the currently configured Wi-Fi SSID (or "(none)" if unconfigured).
+ */
+const char *wifi_app_get_ssid(void);
+
+/**
  * @brief Get the current assigned STA IPv4 address ("0.0.0.0" when disconnected).
  */
 const char *wifi_app_get_ip_str(void);

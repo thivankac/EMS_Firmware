@@ -1,4 +1,10 @@
+/**
+ * @file main.c
+ * @brief EMS Controller entry point: OLED UI, Clavda CLI/OTA, fault detection
+ *        with hysteresis, and 2-stage outage low-power manager.
+ */
 #include <stdio.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -13,18 +19,23 @@
 #include "battery.h"
 #include "rs485_port.h"
 #include "meter_log.h"
+#include "log_manager.h"
+#include "app_config.h"
 #include "ems_dash.h"
 #include <string.h>
 #include "esp_timer.h"
+#include "esp_sleep.h"
+#include "esp_wifi.h"
+#include "driver/rtc_io.h"
 
 
 // 1. Your firmware version. Change it for every build you upload: the
 //    console counts an update done once the board reports it.
-#define CLAVDA_FIRMWARE_VERSION "1.0.0"
+#define CLAVDA_FIRMWARE_VERSION "1.0.2"
 
 // 2. The library, then this board's credentials from the console.
 #include <ClavdaOTA.h>
-#include "clavda_device.h"
+#include "clavda_EMS-ESP32-01.h"
 
 static const char *TAG = "ems";
 
@@ -87,6 +98,14 @@ typedef enum {
 
 static display_page_t s_page = PAGE_ENERGY_METER;
 static volatile bool s_force_redraw = false;
+static bool s_log_pipe = false;
+static volatile bool s_eco_mode = false;
+static volatile uint64_t s_oled_wake_until_ms = 0;
+
+bool ems_is_eco_mode(void)
+{
+    return s_eco_mode;
+}
 
 static void display_task(void *arg)
 {
@@ -129,7 +148,11 @@ static void display_task(void *arg)
         {
             k1_held_ms = 0;
             k1_long_fired = false;
-            s_page = (s_page + 1) % PAGE_COUNT;
+            s_page = (display_page_t)((s_page + 1) % PAGE_COUNT);
+            if (s_eco_mode) {
+                ssd1306_set_power(true);
+                s_oled_wake_until_ms = (uint64_t)(esp_timer_get_time() / 1000ULL) + 15000ULL;
+            }
             board_beep(30);
             ticks_since_refresh = 1000;
         }
@@ -140,6 +163,7 @@ static void display_task(void *arg)
             {
                 k1_long_fired = true;
                 wifi_app_start_portal();
+                log_mgr_event(LOG_LVL_INFO, "WIFI", "Setup portal started (K1 hold)");
                 s_page = PAGE_NETWORK;
                 board_beep(80);
                 vTaskDelay(pdMS_TO_TICKS(60));
@@ -162,9 +186,13 @@ static void display_task(void *arg)
 
             if (s_page == PAGE_ENERGY_METER)
             {
+                app_config_t dcfg;
+                app_config_get(&dcfg);
+                bool one_phase = (dcfg.phase_count == 1);
+
                 // Top header banner
                 ssd1306_draw_rect(0, 0, 64, 10, true, true);
-                ssd1306_draw_string(2, 1, "EMS 3-PHASE", true);
+                ssd1306_draw_string(2, 1, one_phase ? "EMS 1-PHASE" : "EMS 3-PHASE", true);
 
                 energy_meter_snapshot_t s;
                 if (energy_meter_get(&s) && s.valid)
@@ -184,32 +212,45 @@ static void display_task(void *arg)
                     snprintf(line, sizeof(line), "Ia:%5.2fA", s.data.current_a);
                     ssd1306_draw_string(2, 42, line, false);
 
-                    ssd1306_draw_hline(0, 51, 64, true);
-
-                    snprintf(line, sizeof(line), "Vb:%5.1fV", s.data.voltage_b);
-                    ssd1306_draw_string(2, 54, line, false);
-                    snprintf(line, sizeof(line), "Ib:%5.2fA", s.data.current_b);
-                    ssd1306_draw_string(2, 63, line, false);
-
-                    ssd1306_draw_hline(0, 72, 64, true);
-
-                    snprintf(line, sizeof(line), "Vc:%5.1fV", s.data.voltage_c);
-                    ssd1306_draw_string(2, 75, line, false);
-                    snprintf(line, sizeof(line), "Ic:%5.2fA", s.data.current_c);
-                    ssd1306_draw_string(2, 84, line, false);
-
-                    ssd1306_draw_hline(0, 93, 64, true);
-
-                    snprintf(line, sizeof(line), "P:%5luW", (unsigned long)s.data.total_active_power_w);
-                    ssd1306_draw_string(2, 96, line, false);
-
-                    static uint8_t alt_cnt = 0;
-                    if ((alt_cnt++ & 2) == 0) {
+                    if (one_phase)
+                    {
+                        ssd1306_draw_hline(0, 54, 64, true);
+                        snprintf(line, sizeof(line), "P:%5luW", (unsigned long)s.data.total_active_power_w);
+                        ssd1306_draw_string(2, 60, line, false);
                         snprintf(line, sizeof(line), "E:%5.1fkWh", s.data.total_energy_kwh);
-                    } else {
+                        ssd1306_draw_string(2, 74, line, false);
                         snprintf(line, sizeof(line), "PF: %4.2f", s.data.power_factor_total);
+                        ssd1306_draw_string(2, 88, line, false);
                     }
-                    ssd1306_draw_string(2, 105, line, false);
+                    else
+                    {
+                        ssd1306_draw_hline(0, 51, 64, true);
+
+                        snprintf(line, sizeof(line), "Vb:%5.1fV", s.data.voltage_b);
+                        ssd1306_draw_string(2, 54, line, false);
+                        snprintf(line, sizeof(line), "Ib:%5.2fA", s.data.current_b);
+                        ssd1306_draw_string(2, 63, line, false);
+
+                        ssd1306_draw_hline(0, 72, 64, true);
+
+                        snprintf(line, sizeof(line), "Vc:%5.1fV", s.data.voltage_c);
+                        ssd1306_draw_string(2, 75, line, false);
+                        snprintf(line, sizeof(line), "Ic:%5.2fA", s.data.current_c);
+                        ssd1306_draw_string(2, 84, line, false);
+
+                        ssd1306_draw_hline(0, 93, 64, true);
+
+                        snprintf(line, sizeof(line), "P:%5luW", (unsigned long)s.data.total_active_power_w);
+                        ssd1306_draw_string(2, 96, line, false);
+
+                        static uint8_t alt_cnt = 0;
+                        if ((alt_cnt++ & 2) == 0) {
+                            snprintf(line, sizeof(line), "E:%5.1fkWh", s.data.total_energy_kwh);
+                        } else {
+                            snprintf(line, sizeof(line), "PF: %4.2f", s.data.power_factor_total);
+                        }
+                        ssd1306_draw_string(2, 105, line, false);
+                    }
                 }
                 else
                 {
@@ -278,7 +319,14 @@ static void display_task(void *arg)
                 snprintf(line, sizeof(line), "WiFi:%s", wifi_app_is_connected() ? "OK" : "NO");
                 ssd1306_draw_string(2, 13, line, false);
 
-                if (wifi_app_is_connected())
+                if (wifi_app_is_portal_active())
+                {
+                    ssd1306_draw_string(2, 24, "Setup AP:", false);
+                    ssd1306_draw_string(2, 34, wifi_app_get_ap_ssid(), false);
+                    ssd1306_draw_string(2, 46, "192.168.", false);
+                    ssd1306_draw_string(2, 56, "4.1", false);
+                }
+                else if (wifi_app_is_connected())
                 {
                     snprintf(line, sizeof(line), "Sig:%ddBm", (int)wifi_app_get_rssi());
                     ssd1306_draw_string(2, 23, line, false);
@@ -303,13 +351,6 @@ static void display_task(void *arg)
                     {
                         ssd1306_draw_string(2, 47, ip, false);
                     }
-                }
-                else if (wifi_app_is_portal_active())
-                {
-                    ssd1306_draw_string(2, 24, "Setup AP:", false);
-                    ssd1306_draw_string(2, 34, wifi_app_get_ap_ssid(), false);
-                    ssd1306_draw_string(2, 46, "192.168.", false);
-                    ssd1306_draw_string(2, 56, "4.1", false);
                 }
                 else
                 {
@@ -359,16 +400,61 @@ static bool parse_on_off(const char *arg, bool *out)
     return false;
 }
 
+static void format_uptime(char *buf, size_t size)
+{
+    uint32_t total_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+    uint32_t days    = total_s / 86400U;
+    uint32_t hours   = (total_s % 86400U) / 3600U;
+    uint32_t mins    = (total_s % 3600U) / 60U;
+    uint32_t secs    = total_s % 60U;
+    snprintf(buf, size, "%lud %02luh %02lum %02lus",
+             (unsigned long)days, (unsigned long)hours,
+             (unsigned long)mins, (unsigned long)secs);
+}
+
+static void write_cli_header_lines(void)
+{
+    char up[32];
+    app_config_t cfg;
+    app_config_get(&cfg);
+    format_uptime(up, sizeof(up));
+    clavda_serial_printf("\033[1;33m========================================\033[K\n");
+    clavda_serial_printf("  EMS Online | %s | FW v%s\033[K\n", cfg.location, CLAVDA_FIRMWARE_VERSION);
+    clavda_serial_printf("  Up: %s\033[K\n", up);
+    clavda_serial_printf("  WiFi: %s (%s)\033[K\n", wifi_app_get_ssid(), wifi_app_get_ip_str());
+    clavda_serial_printf("  Type \"help\" for commands\033[K\n");
+    clavda_serial_printf("========================================\033[0m\033[K\n");
+}
+
+static void print_cli_header(void)
+{
+    clavda_serial_printf("\033[1;1H");
+    write_cli_header_lines();
+}
+
+static void update_cli_header_realtime(void)
+{
+    clavda_serial_printf("\033[s\033[1;1H");
+    write_cli_header_lines();
+    clavda_serial_printf("\033[u");
+}
+
 static void cmd_status(void)
 {
-    uint32_t up_s = (uint32_t)(esp_timer_get_time() / 1000000);
+    char up[32];
+    app_config_t cfg;
+    app_config_get(&cfg);
+    format_uptime(up, sizeof(up));
     clavda_serial_printf("--- System Status ---\n");
+    clavda_serial_printf("  Location   : %s\n", cfg.location);
     clavda_serial_printf("  FW Version : %s\n", CLAVDA_FIRMWARE_VERSION);
-    clavda_serial_printf("  Uptime     : %lu s\n", (unsigned long)up_s);
+    clavda_serial_printf("  Uptime     : %s\n", up);
     clavda_serial_printf("  Free Heap  : %u B\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     clavda_serial_printf("  Reset      : %s\n", reset_reason_text(esp_reset_reason()));
     clavda_serial_printf("  WiFi       : %s\n", wifi_app_get_status_str());
+    clavda_serial_printf("  SSID       : %s\n", wifi_app_get_ssid());
     clavda_serial_printf("  IP Addr    : %s\n", wifi_app_get_ip_str());
+    clavda_serial_printf("  Log Web UI : http://%s:8080\n", wifi_app_get_ip_str());
     clavda_serial_printf("  RSSI       : %d dBm\n", (int)wifi_app_get_rssi());
     clavda_serial_printf("  OLED Page  : %d/%d\n", (int)s_page + 1, PAGE_COUNT);
 }
@@ -387,15 +473,19 @@ static void cmd_meter(void)
                              (unsigned long)s.ok_count, (unsigned long)s.fail_count);
         return;
     }
-    clavda_serial_printf("--- Energy Meter ---\n");
+    app_config_t cfg;
+    app_config_get(&cfg);
+    clavda_serial_printf("--- Energy Meter (%u-Phase) ---\n", (unsigned)cfg.phase_count);
     clavda_serial_printf("  Mains      : %s\n", s.mains_present ? "OK" : "NO");
     clavda_serial_printf("  Frequency  : %.2f Hz\n", s.data.voltage_frequency);
     clavda_serial_printf("  Total P    : %lu W\n", (unsigned long)s.data.total_active_power_w);
     clavda_serial_printf("  Total E    : %.2f kWh\n", s.data.total_energy_kwh);
     clavda_serial_printf("  Power Fac  : %.2f\n", s.data.power_factor_total);
     clavda_serial_printf("  Phase A    : %.1f V  |  %.2f A  |  %.2f kWh\n", s.data.voltage_a, s.data.current_a, s.data.energy_a_kwh);
-    clavda_serial_printf("  Phase B    : %.1f V  |  %.2f A  |  %.2f kWh\n", s.data.voltage_b, s.data.current_b, s.data.energy_b_kwh);
-    clavda_serial_printf("  Phase C    : %.1f V  |  %.2f A  |  %.2f kWh\n", s.data.voltage_c, s.data.current_c, s.data.energy_c_kwh);
+    if (cfg.phase_count == 3) {
+        clavda_serial_printf("  Phase B    : %.1f V  |  %.2f A  |  %.2f kWh\n", s.data.voltage_b, s.data.current_b, s.data.energy_b_kwh);
+        clavda_serial_printf("  Phase C    : %.1f V  |  %.2f A  |  %.2f kWh\n", s.data.voltage_c, s.data.current_c, s.data.energy_c_kwh);
+    }
     clavda_serial_printf("  Polls      : ok=%lu  fail=%lu  age=%lu ms\n",
                          (unsigned long)s.ok_count, (unsigned long)s.fail_count,
                          (unsigned long)s.age_ms);
@@ -421,8 +511,14 @@ static void cmd_help(void)
     clavda_serial_printf("=== EMS Commands ===\n");
     clavda_serial_printf("  help                           - Show this list\n");
     clavda_serial_printf("  status                         - System, WiFi, heap, uptime\n");
+    clavda_serial_printf("  report                         - Print full EMS report once\n");
     clavda_serial_printf("  meter                          - JSY-MK-333G meter data\n");
-    clavda_serial_printf("  log [start|stop|dump|clear]    - CSV meter logger\n");
+    clavda_serial_printf("  log [start|stop|clear]         - CSV meter logger\n");
+    clavda_serial_printf("  logpipe [on|off]               - Toggle live EMS report stream\n");
+    clavda_serial_printf("  events [list|YYYY-MM-DD|err|warn|idf|clear] - 30-day logs\n");
+    clavda_serial_printf("  energy                         - Daily/Week/Month/Year kWh\n");
+    clavda_serial_printf("  config                         - Show NVS thresholds & settings\n");
+    clavda_serial_printf("  set <key> <val>                - Update setting remotely\n");
     clavda_serial_printf("  bat                            - 18650 battery & charger\n");
     clavda_serial_printf("  relays                         - Show relay states\n");
     clavda_serial_printf("  relay <1|2> <on|off>           - Switch relay 1 or 2\n");
@@ -432,8 +528,84 @@ static void cmd_help(void)
     clavda_serial_printf("  page <1|2|3>                   - Switch OLED page\n");
     clavda_serial_printf("  wifi <ssid> <pass>             - Save Wi-Fi & reconnect\n");
     clavda_serial_printf("  wifi portal                    - Start 192.168.4.1 setup AP\n");
+    clavda_serial_printf("  clear                          - Clear serial monitor\n");
     clavda_serial_printf("  beep                           - Sound buzzer\n");
     clavda_serial_printf("  reboot                         - Restart ESP32\n");
+}
+
+static void cmd_report(void)
+{
+    char up[32];
+    format_uptime(up, sizeof(up));
+    clavda_serial_printf("=== EMS Report (Up: %s) ===\n", up);
+    cmd_meter();
+    cmd_bat();
+    clavda_serial_printf("--- Wi-Fi ---\n");
+    clavda_serial_printf("  Status     : %s\n", wifi_app_get_status_str());
+    clavda_serial_printf("  SSID       : %s\n", wifi_app_get_ssid());
+    clavda_serial_printf("  IP Addr    : %s\n", wifi_app_get_ip_str());
+    clavda_serial_printf("  Log Web UI : http://%s:8080\n", wifi_app_get_ip_str());
+    clavda_serial_printf("  RSSI       : %d dBm\n", (int)wifi_app_get_rssi());
+}
+
+static void cmd_energy(void)
+{
+    float td = 0, wk = 0, mo = 0, yr = 0;
+    energy_day_summary_t days[7];
+    size_t cnt = 0;
+    meter_log_get_energy_totals(&td, &wk, &mo, &yr, days, 7, &cnt);
+    clavda_serial_printf("--- Energy Summary ---\n");
+    clavda_serial_printf("  Today : %.2f kWh | Week : %.2f kWh\n", td, wk);
+    clavda_serial_printf("  Month : %.2f kWh | Year : %.2f kWh\n", mo, yr);
+    for (size_t i = cnt; i > 0; i--) {
+        clavda_serial_printf("  %s : %.2f kWh (Peak %lu W)\n",
+                             days[i - 1].date, days[i - 1].kwh, (unsigned long)days[i - 1].peak_w);
+    }
+}
+
+static void cmd_config(void)
+{
+    app_config_t c;
+    app_config_get(&c);
+    clavda_serial_printf("--- NVS Settings ---\n");
+    clavda_serial_printf("  loc=%.31s | phase=%u | tariff=%.2f | tz=%s\n",
+                         c.location, (unsigned)c.phase_count, c.tariff_per_kwh, c.tz_str);
+    clavda_serial_printf("  ov=%.1fV | uv=%.1fV | oc=%.1fA | bat_low=%u%% | bat_crit=%u%%\n",
+                         c.over_volt_v, c.under_volt_v, c.over_curr_a,
+                         (unsigned)c.bat_low_soc, (unsigned)c.bat_crit_soc);
+    clavda_serial_printf("  eco_delay=%us | sleep_soc=%u%% | sleep_wake=%us | csv_int=%us | beep=%u\n",
+                         (unsigned)c.eco_delay_s, (unsigned)c.sleep_soc, (unsigned)c.sleep_wake_s,
+                         (unsigned)c.csv_interval_s, (unsigned)c.beep_on_fault);
+}
+
+static void cmd_set(const char *args)
+{
+    char key[20] = {0}, val[32] = {0};
+    if (sscanf(args, "%19s %31[^\n]", key, val) < 2) {
+        clavda_serial_printf("Keys: loc, phase(1|3), ov, uv, oc, bat_low, bat_crit, eco_delay, sleep_soc, sleep_wake, csv_int, tariff, beep(0|1), tz\n");
+        return;
+    }
+    app_config_t c;
+    app_config_get(&c);
+    if      (strcmp(key, "loc") == 0)        { strncpy(c.location, val, sizeof(c.location) - 1); c.location[sizeof(c.location) - 1] = '\0'; }
+    else if (strcmp(key, "tz") == 0)         { strncpy(c.tz_str, val, sizeof(c.tz_str) - 1); c.tz_str[sizeof(c.tz_str) - 1] = '\0'; }
+    else if (strcmp(key, "phase") == 0)      c.phase_count    = (uint8_t)atoi(val);
+    else if (strcmp(key, "ov") == 0)         c.over_volt_v    = strtof(val, NULL);
+    else if (strcmp(key, "uv") == 0)         c.under_volt_v   = strtof(val, NULL);
+    else if (strcmp(key, "oc") == 0)         c.over_curr_a    = strtof(val, NULL);
+    else if (strcmp(key, "bat_low") == 0)    c.bat_low_soc    = (uint8_t)atoi(val);
+    else if (strcmp(key, "bat_crit") == 0)   c.bat_crit_soc   = (uint8_t)atoi(val);
+    else if (strcmp(key, "eco_delay") == 0)  c.eco_delay_s    = (uint16_t)atoi(val);
+    else if (strcmp(key, "sleep_soc") == 0)  c.sleep_soc      = (uint8_t)atoi(val);
+    else if (strcmp(key, "sleep_wake") == 0) c.sleep_wake_s   = (uint16_t)atoi(val);
+    else if (strcmp(key, "csv_int") == 0)    c.csv_interval_s = (uint16_t)atoi(val);
+    else if (strcmp(key, "tariff") == 0)     c.tariff_per_kwh = strtof(val, NULL);
+    else if (strcmp(key, "beep") == 0)       c.beep_on_fault  = (atoi(val) != 0);
+    else { clavda_serial_printf("Unknown key: %s\n", key); return; }
+
+    app_config_set(&c);
+    log_mgr_event(LOG_LVL_INFO, "CFG", "CLI set %s=%s", key, val);
+    clavda_serial_printf("Saved %s -> %s\n", key, val);
 }
 
 // A line typed in the console's Serial Monitor arrives here.
@@ -449,8 +621,23 @@ static void onMessage(const char *line, size_t len, void *user)
         cmd_help();
     } else if (strcmp(line, "status") == 0) {
         cmd_status();
+    } else if (strcmp(line, "report") == 0) {
+        cmd_report();
     } else if (strcmp(line, "meter") == 0) {
         cmd_meter();
+    } else if (strcmp(line, "logpipe") == 0) {
+        s_log_pipe = !s_log_pipe;
+        clavda_serial_capture_logs(s_log_pipe);
+        clavda_serial_printf("Log pipe -> %s\n", s_log_pipe ? "ON" : "OFF");
+    } else if (strncmp(line, "logpipe ", 8) == 0) {
+        bool on = false;
+        if (parse_on_off(line + 8, &on)) {
+            s_log_pipe = on;
+            clavda_serial_capture_logs(s_log_pipe);
+            clavda_serial_printf("Log pipe -> %s\n", s_log_pipe ? "ON" : "OFF");
+        } else {
+            clavda_serial_printf("Usage: logpipe [on|off]\n");
+        }
     } else if (strcmp(line, "log") == 0) {
         size_t bytes = 0;
         uint32_t rows = 0;
@@ -465,11 +652,25 @@ static void onMessage(const char *line, size_t len, void *user)
     } else if (strcmp(line, "log stop") == 0) {
         meter_log_set_enabled(false);
         clavda_serial_printf("CSV logging -> OFF\n");
-    } else if (strcmp(line, "log dump") == 0) {
-        meter_log_dump_csv();
     } else if (strcmp(line, "log clear") == 0) {
         meter_log_clear();
         clavda_serial_printf("CSV log cleared\n");
+    } else if (strcmp(line, "events") == 0) {
+        log_mgr_dump_events(NULL, 20);
+    } else if (strcmp(line, "events list") == 0) {
+        log_mgr_list_dates();
+    } else if (strcmp(line, "events err") == 0) {
+        log_mgr_dump_events("[ERR ]", 20);
+    } else if (strcmp(line, "events warn") == 0) {
+        log_mgr_dump_events("[WARN]", 20);
+    } else if (strcmp(line, "events idf") == 0) {
+        log_mgr_dump_idf(20);
+    } else if (strcmp(line, "events clear") == 0) {
+        log_mgr_clear_events();
+        log_mgr_clear_idf();
+        clavda_serial_printf("Event & IDF logs cleared\n");
+    } else if (strncmp(line, "events ", 7) == 0) {
+        log_mgr_dump_date(line + 7, 30);
     } else if (strcmp(line, "bat") == 0) {
         cmd_bat();
     } else if (strcmp(line, "relays") == 0) {
@@ -484,6 +685,7 @@ static void onMessage(const char *line, size_t len, void *user)
             (ch == 1 || ch == 2) && parse_on_off(state, &on)) {
             board_relay_t r = (ch == 1) ? BOARD_RELAY_1 : BOARD_RELAY_2;
             board_relay_set(r, on);
+            log_mgr_event(LOG_LVL_INFO, "CLI", "RLY%d -> %s", ch, on ? "ON" : "OFF");
             clavda_serial_printf("RLY%d -> %s\n", ch, on ? "ON" : "OFF");
         } else {
             clavda_serial_printf("Usage: relay <1|2> <on|off>\n");
@@ -509,6 +711,7 @@ static void onMessage(const char *line, size_t len, void *user)
             for (size_t i = 0; i < sizeof(rail_map) / sizeof(rail_map[0]); i++) {
                 if (strcmp(name, rail_map[i].name) == 0) {
                     board_rail_set(rail_map[i].rail, on);
+                    log_mgr_event(LOG_LVL_INFO, "RAIL", "Rail %s -> %s (CLI)", name, on ? "ON" : "OFF");
                     clavda_serial_printf("Rail %s -> %s\n", name, on ? "ON" : "OFF");
                     matched = true;
                     break;
@@ -545,9 +748,21 @@ static void onMessage(const char *line, size_t len, void *user)
         } else {
             clavda_serial_printf("Usage: wifi <ssid> <pass>  OR  wifi portal\n");
         }
+    } else if (strcmp(line, "clear") == 0 || strcmp(line, "cls") == 0) {
+        clavda_serial_printf("\033[2J\033[H");
+        print_cli_header();
     } else if (strcmp(line, "beep") == 0) {
         board_beep(100);
+        log_mgr_event(LOG_LVL_INFO, "BUZZ", "Buzzer beep (CLI)");
         clavda_serial_printf("Beep!\n");
+    } else if (strcmp(line, "energy") == 0) {
+        cmd_energy();
+    } else if (strcmp(line, "config") == 0) {
+        cmd_config();
+    } else if (strncmp(line, "set ", 4) == 0) {
+        cmd_set(line + 4);
+    } else if (strcmp(line, "set") == 0) {
+        cmd_set("");
     } else if (strcmp(line, "reboot") == 0) {
         clavda_serial_printf("Rebooting...\n");
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -557,18 +772,234 @@ static void onMessage(const char *line, size_t len, void *user)
     }
 }
 
+/* Sound 3 short beeps on critical faults when beep_on_fault is enabled */
+static void beep_fault_alert(void)
+{
+    for (int i = 0; i < 3; i++) {
+        board_beep(120);
+        if (i < 2) vTaskDelay(pdMS_TO_TICKS(80));
+    }
+}
+
+/* Evaluate meter & battery snapshots against NVS thresholds with hysteresis */
+static void check_ems_fault_events(bool meter_ok, const energy_meter_snapshot_t *s, const app_config_t *cfg)
+{
+    static int  prev_mains      = -1;
+    static int  prev_comm       = -1;
+    static bool over_volt_active  = false;
+    static bool under_volt_active = false;
+    static bool over_curr_active  = false;
+    static bool low_bat_logged    = false;
+    static bool crit_bat_logged   = false;
+
+    bool comm_ok = (meter_ok && s->age_ms <= 15000);
+    if (prev_comm != -1 && (int)comm_ok != prev_comm) {
+        log_mgr_event(comm_ok ? LOG_LVL_INFO : LOG_LVL_WARN,
+                      "METER", comm_ok ? "Energy meter communication restored"
+                                       : "Energy meter communication lost");
+    }
+    if (meter_ok || prev_comm == 1) {
+        prev_comm = comm_ok ? 1 : 0;
+    }
+
+    if (meter_ok) {
+        int cur_mains = s->mains_present ? 1 : 0;
+        if (prev_mains != -1 && cur_mains != prev_mains) {
+            log_mgr_event(cur_mains ? LOG_LVL_INFO : LOG_LVL_ERR,
+                          "GRID", cur_mains ? "Mains power restored" : "Mains power LOST");
+            if (!cur_mains && cfg->beep_on_fault) beep_fault_alert();
+        }
+        prev_mains = cur_mains;
+
+        float va = s->data.voltage_a, vb = s->data.voltage_b, vc = s->data.voltage_c;
+        float vmax = fmaxf(va, fmaxf(vb, vc));
+        if (!over_volt_active && vmax > cfg->over_volt_v) {
+            log_mgr_event(LOG_LVL_ERR, "VOLT",
+                          "Over-voltage: Va=%.1fV Vb=%.1fV Vc=%.1fV", va, vb, vc);
+            if (cfg->beep_on_fault) beep_fault_alert();
+            over_volt_active = true;
+        } else if (over_volt_active && vmax < (cfg->over_volt_v - 5.0f)) {
+            log_mgr_event(LOG_LVL_INFO, "VOLT",
+                          "Over-voltage cleared (max %.1fV)", vmax);
+            over_volt_active = false;
+        }
+
+        if (s->mains_present) {
+            bool uv = ((va > 20.0f && va < cfg->under_volt_v) ||
+                       (vb > 20.0f && vb < cfg->under_volt_v) ||
+                       (vc > 20.0f && vc < cfg->under_volt_v));
+            bool uv_clr = ((va <= 20.0f || va > (cfg->under_volt_v + 7.0f)) &&
+                           (vb <= 20.0f || vb > (cfg->under_volt_v + 7.0f)) &&
+                           (vc <= 20.0f || vc > (cfg->under_volt_v + 7.0f)));
+            if (!under_volt_active && uv) {
+                log_mgr_event(LOG_LVL_WARN, "VOLT",
+                              "Under-voltage: Va=%.1fV Vb=%.1fV Vc=%.1fV", va, vb, vc);
+                under_volt_active = true;
+            } else if (under_volt_active && uv_clr) {
+                log_mgr_event(LOG_LVL_INFO, "VOLT", "Under-voltage cleared");
+                under_volt_active = false;
+            }
+        }
+
+        float ia = s->data.current_a, ib = s->data.current_b, ic = s->data.current_c;
+        float imax = fmaxf(ia, fmaxf(ib, ic));
+        if (!over_curr_active && imax > cfg->over_curr_a) {
+            log_mgr_event(LOG_LVL_ERR, "CURR",
+                          "Over-current: Ia=%.2fA Ib=%.2fA Ic=%.2fA", ia, ib, ic);
+            if (cfg->beep_on_fault) beep_fault_alert();
+            over_curr_active = true;
+        } else if (over_curr_active && imax < (cfg->over_curr_a - 2.0f)) {
+            log_mgr_event(LOG_LVL_INFO, "CURR",
+                          "Over-current cleared (max %.2fA)", imax);
+            over_curr_active = false;
+        }
+    }
+
+    battery_info_t bat_chk;
+    if (battery_get_info(&bat_chk) == ESP_OK) {
+        if (bat_chk.state == BATTERY_DISCHARGING && bat_chk.soc < (float)cfg->bat_crit_soc) {
+            if (!crit_bat_logged) {
+                log_mgr_event(LOG_LVL_ERR, "BAT", "Critical battery: %.0f%% (%.2fV)",
+                              bat_chk.soc, bat_chk.voltage);
+                if (cfg->beep_on_fault) beep_fault_alert();
+                crit_bat_logged = true;
+            }
+        } else if (bat_chk.soc > (float)(cfg->bat_crit_soc + 5)) {
+            crit_bat_logged = false;
+        }
+
+        if (bat_chk.state == BATTERY_DISCHARGING && bat_chk.soc < (float)cfg->bat_low_soc) {
+            if (!low_bat_logged) {
+                log_mgr_event(LOG_LVL_WARN, "BAT", "Low battery: %.0f%% (%.2fV)",
+                              bat_chk.soc, bat_chk.voltage);
+                low_bat_logged = true;
+            }
+        } else if (bat_chk.soc > (float)(cfg->bat_low_soc + 5)) {
+            low_bat_logged = false;
+        }
+    }
+}
+
+/* Shut down peripherals and enter ESP32-S3 Deep Sleep; wake on CHRG_N/STDBY_N LOW or timer */
+static void enter_deep_sleep_mode(uint16_t wake_s)
+{
+    ssd1306_set_power(false);
+    esp_wifi_stop();
+    board_rails_all_off();
+
+    /* Wake immediately when charger/mains returns (CHRG_N=GPIO5 or STDBY_N=GPIO6 goes LOW) */
+    rtc_gpio_init(PIN_CHRG_N);
+    rtc_gpio_set_direction(PIN_CHRG_N, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_en(PIN_CHRG_N);
+    rtc_gpio_pulldown_dis(PIN_CHRG_N);
+
+    rtc_gpio_init(PIN_STDBY_N);
+    rtc_gpio_set_direction(PIN_STDBY_N, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_en(PIN_STDBY_N);
+    rtc_gpio_pulldown_dis(PIN_STDBY_N);
+
+    esp_sleep_enable_ext1_wakeup((1ULL << PIN_CHRG_N) | (1ULL << PIN_STDBY_N),
+                                 ESP_EXT1_WAKEUP_ANY_LOW);
+    /* Backup timer wakeup to poll AC mains */
+    esp_sleep_enable_timer_wakeup((uint64_t)wake_s * 1000000ULL);
+    esp_deep_sleep_start();
+}
+
+/* 2-stage outage power manager: Eco Mode (light power save) -> Deep Sleep below sleep_soc */
+static void manage_outage_power(bool meter_ok, const energy_meter_snapshot_t *s, const app_config_t *cfg)
+{
+    static uint64_t s_outage_start_ms = 0;
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
+
+    if (meter_ok) {
+        if (!s->mains_present) {
+            if (s_outage_start_ms == 0) s_outage_start_ms = now_ms;
+        } else {
+            s_outage_start_ms = 0;
+        }
+    }
+
+    battery_info_t bat;
+    if (battery_get_info(&bat) != ESP_OK) return;
+
+    if (s_eco_mode && ((meter_ok && s->mains_present) || bat.state != BATTERY_DISCHARGING)) {
+        s_eco_mode = false;
+        s_oled_wake_until_ms = 0;
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        ssd1306_set_power(true);
+        s_force_redraw = true;
+        log_mgr_event(LOG_LVL_INFO, "PWR", "Power restored, Normal Mode ON");
+        return;
+    }
+
+    if (s_outage_start_ms != 0 && (now_ms - s_outage_start_ms) >= ((uint64_t)cfg->eco_delay_s * 1000ULL) &&
+        bat.state == BATTERY_DISCHARGING) {
+        if (!s_eco_mode) {
+            s_eco_mode = true;
+            board_rail_set(BOARD_RAIL_CAN485_5V, false);
+            board_rail_set(BOARD_RAIL_PCIE_3V3, false);
+            esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+            ssd1306_set_power(false);
+            log_mgr_event(LOG_LVL_INFO, "PWR", "Outage Eco Mode ON (Wi-Fi modem sleep, OLED/rails off)");
+        } else if (s_oled_wake_until_ms > 0 && now_ms >= s_oled_wake_until_ms) {
+            s_oled_wake_until_ms = 0;
+            ssd1306_set_power(false);
+        }
+
+        if (bat.soc < (float)cfg->sleep_soc) {
+            log_mgr_event(LOG_LVL_WARN, "PWR",
+                          "Battery %.0f%% & mains lost -> Deep Sleep (wake on mains/%us)",
+                          bat.soc, (unsigned)cfg->sleep_wake_s);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            enter_deep_sleep_mode(cfg->sleep_wake_s);
+        }
+    }
+}
+
 void app_main(void)
 {
-    clavda_serial_begin(115200, 0);
-    clavda_serial_capture_logs(true);
+    clavda_serial_begin(115200, 16384);
+    clavda_serial_capture_logs(false); /* Keep Clavda Serial Monitor quiet until "log pipe on" */
     clavda_serial_on_message(onMessage, NULL);
 
     ESP_ERROR_CHECK(board_init());
     print_banner();
 
+    ESP_ERROR_CHECK(app_config_init());
     ESP_ERROR_CHECK(battery_init());
+
+    app_config_t boot_cfg;
+    app_config_get(&boot_cfg);
+
+    /* Fast check on Deep Sleep timer wakeup: if still discharging below threshold & no mains, sleep again */
+    bool meter_started = false;
+    if ((esp_sleep_get_wakeup_causes() & BIT(ESP_SLEEP_WAKEUP_TIMER)) != 0) {
+        battery_info_t bat_w;
+        if (battery_get_info(&bat_w) == ESP_OK &&
+            bat_w.state == BATTERY_DISCHARGING && bat_w.soc < (float)boot_cfg.sleep_soc) {
+            ESP_ERROR_CHECK(energy_meter_start());
+            meter_started = true;
+            bool mains_back = false;
+            for (int i = 0; i < 15; i++) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                energy_meter_snapshot_t sw;
+                if (energy_meter_get(&sw) && sw.valid && sw.mains_present) {
+                    mains_back = true;
+                    break;
+                }
+            }
+            if (!mains_back) {
+                enter_deep_sleep_mode(boot_cfg.sleep_wake_s);
+            }
+        }
+    }
+
+    xTaskCreate(heartbeat_task,  "heartbeat",  3072, NULL, 3, NULL);
     ESP_ERROR_CHECK(rs485_port_init(9600));
     ESP_ERROR_CHECK(meter_log_init());
+    ESP_ERROR_CHECK(log_manager_init());
+    log_mgr_event(LOG_LVL_INFO, "BOOT", "FW v%s started (reset: %s)",
+                  CLAVDA_FIRMWARE_VERSION, reset_reason_text(esp_reset_reason()));
 
     // Create dashboard widgets BEFORE clavda_begin() so initial values &
     // control callbacks are registered as soon as Clavda connects.
@@ -577,68 +1008,97 @@ void app_main(void)
     // 3. Join Wi-Fi via wifi_app (loads credentials from NVS, falls back to
     //    http://192.168.4.1 Setup AP if disconnected for 20s or K1 held 3s).
     ESP_ERROR_CHECK(wifi_app_init());
+    log_manager_start_web();
 
-    // 4. Connect to Clavda. False means clavda_device.h is missing.
+    // 4. Connect to Clavda. False means device credential header is missing.
     if (!clavda_begin(&CLAVDA_DEVICE)) {
-        printf("No credentials: add clavda_device.h from the console.\n");
+        printf("No credentials: add clavda_EMS-ESP32-01.h from the console.\n");
     }
 
-    xTaskCreate(heartbeat_task,  "heartbeat",  3072, NULL, 3, NULL);
     xTaskCreate(display_task,    "display",    4096, NULL, 4, NULL);
-    ESP_ERROR_CHECK(energy_meter_start());
+    if (!meter_started) {
+        ESP_ERROR_CHECK(energy_meter_start());
+    }
 
     TickType_t lastReport = 0;
+    TickType_t lastCsv    = 0;
     TickType_t lastDash   = 0;
+    TickType_t lastHeader = 0;
+    size_t prev_monitors  = 0;
     while (1)
     {
         // 5. Keep the connection alive; updates install from here too.
         clavda_loop();
 
         const TickType_t now = xTaskGetTickCount();
+        size_t cur_monitors = clavda_serial_monitors();
+        if (prev_monitors == 0 && cur_monitors > 0) {
+            clavda_serial_printf("\033[2J\033[H");
+            print_cli_header();
+            lastHeader = now;
+        } else if (cur_monitors > 0 && (now - lastHeader >= pdMS_TO_TICKS(5000))) {
+            lastHeader = now;
+            update_cli_header_realtime();
+        }
+        prev_monitors = cur_monitors;
+
         if (now - lastDash >= pdMS_TO_TICKS(2000)) {
             lastDash = now;
             ems_dash_update();
         }
+        app_config_t cfg;
+        app_config_get(&cfg);
+        if (now - lastCsv >= pdMS_TO_TICKS((uint32_t)cfg.csv_interval_s * 1000U)) {
+            lastCsv = now;
+            energy_meter_snapshot_t sc;
+            if (energy_meter_get(&sc) && sc.valid) {
+                meter_log_append((uint32_t)(now / configTICK_RATE_HZ), &sc);
+            }
+        }
         if (now - lastReport >= pdMS_TO_TICKS(5000)) {
             lastReport = now;
-            ESP_LOGI(TAG, "=== EMS Report (Up: %lus) ===",
-                     (unsigned long)(now / configTICK_RATE_HZ));
 
             energy_meter_snapshot_t s;
-            if (energy_meter_get(&s) && s.valid)
-            {
-                ESP_LOGI(TAG, "  Mains : %s | Freq: %.2f Hz | P: %lu W | E: %.2f kWh | PF: %.2f",
-                         s.mains_present ? "OK" : "NO",
-                         s.data.voltage_frequency,
-                         (unsigned long)s.data.total_active_power_w,
-                         s.data.total_energy_kwh,
-                         s.data.power_factor_total);
-                ESP_LOGI(TAG, "  L1    : %.1f V | %.2f A", s.data.voltage_a, s.data.current_a);
-                ESP_LOGI(TAG, "  L2    : %.1f V | %.2f A", s.data.voltage_b, s.data.current_b);
-                ESP_LOGI(TAG, "  L3    : %.1f V | %.2f A", s.data.voltage_c, s.data.current_c);
-                ESP_LOGI(TAG, "  Polls : ok=%lu | fail=%lu | age=%lu ms",
-                         (unsigned long)s.ok_count, (unsigned long)s.fail_count,
-                         (unsigned long)s.age_ms);
-            }
-            else
-            {
-                ESP_LOGW(TAG, "  Meter : waiting (%s) ok=%lu fail=%lu",
-                         jsy_status_str(s.last_status),
-                         (unsigned long)s.ok_count, (unsigned long)s.fail_count);
-            }
+            bool meter_ok = (energy_meter_get(&s) && s.valid);
+            check_ems_fault_events(meter_ok, &s, &cfg);
+            manage_outage_power(meter_ok, &s, &cfg);
 
-            meter_log_append((uint32_t)(now / configTICK_RATE_HZ), &s);
+            if (s_log_pipe) {
+                char up[32];
+                format_uptime(up, sizeof(up));
+                ESP_LOGI(TAG, "=== EMS Report (Up: %s) ===", up);
+                if (meter_ok) {
+                    ESP_LOGI(TAG, "  Mains : %s | Freq: %.2f Hz | P: %lu W | E: %.2f kWh | PF: %.2f",
+                             s.mains_present ? "OK" : "NO",
+                             s.data.voltage_frequency,
+                             (unsigned long)s.data.total_active_power_w,
+                             s.data.total_energy_kwh,
+                             s.data.power_factor_total);
+                    ESP_LOGI(TAG, "  L1    : %.1f V | %.2f A", s.data.voltage_a, s.data.current_a);
+                    if (cfg.phase_count == 3) {
+                        ESP_LOGI(TAG, "  L2    : %.1f V | %.2f A", s.data.voltage_b, s.data.current_b);
+                        ESP_LOGI(TAG, "  L3    : %.1f V | %.2f A", s.data.voltage_c, s.data.current_c);
+                    }
+                    ESP_LOGI(TAG, "  Polls : ok=%lu | fail=%lu | age=%lu ms",
+                             (unsigned long)s.ok_count, (unsigned long)s.fail_count,
+                             (unsigned long)s.age_ms);
+                } else {
+                    ESP_LOGW(TAG, "  Meter : waiting (%s) ok=%lu fail=%lu",
+                             jsy_status_str(s.last_status),
+                             (unsigned long)s.ok_count, (unsigned long)s.fail_count);
+                }
 
-            battery_info_t bat;
-            if (battery_get_info(&bat) == ESP_OK)
-            {
-                ESP_LOGI(TAG, "  Bat   : %.2f V (%.0f%%) | %s",
-                         bat.voltage, bat.soc, battery_state_str(bat.state));
+                battery_info_t bat;
+                if (battery_get_info(&bat) == ESP_OK) {
+                    ESP_LOGI(TAG, "  Bat   : %.2f V (%.0f%%) | %s",
+                             bat.voltage, bat.soc, battery_state_str(bat.state));
+                }
+                ESP_LOGI(TAG, "  WiFi  : %s | %s (%s, %d dBm)",
+                         wifi_app_get_status_str(),
+                         wifi_app_get_ssid(),
+                         wifi_app_get_ip_str(),
+                         (int)wifi_app_get_rssi());
             }
-            ESP_LOGI(TAG, "  WiFi  : %s (%s, %d dBm)",
-                     wifi_app_get_status_str(),
-                     wifi_app_get_ip_str(),
-                     (int)wifi_app_get_rssi());
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }

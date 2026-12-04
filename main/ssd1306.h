@@ -92,6 +92,11 @@ void ssd1306_draw_vline(int x, int y, int height, bool on);
 void ssd1306_draw_rect(int x, int y, int w, int h, bool fill, bool on);
 
 /**
+ * @brief Turn the OLED panel ON (0xAF) or OFF (0xAE) to save power.
+ */
+void ssd1306_set_power(bool on);
+
+/**
  * @brief Push the internal framebuffer to the SSD1306 display via I2C.
  * @return ESP_OK on success, or error code on failure.
  */

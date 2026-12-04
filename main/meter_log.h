@@ -32,14 +32,29 @@ void meter_log_append(uint32_t uptime_s, const energy_meter_snapshot_t *jsy);
 void meter_log_get_stats(size_t *out_bytes, uint32_t *out_rows);
 
 /**
- * @brief Stream /spiffs/meter.csv over Clavda serial line by line.
- */
-void meter_log_dump_csv(void);
-
-/**
  * @brief Erase /spiffs/meter.csv and write a fresh CSV header.
  */
 esp_err_t meter_log_clear(void);
+
+/**
+ * @brief Path to the persistent daily energy rollup CSV (/spiffs/energy_daily.csv).
+ */
+#define ENERGY_DAILY_CSV_PATH "/spiffs/energy_daily.csv"
+
+typedef struct {
+    char     date[12];
+    float    kwh;
+    uint32_t peak_w;
+} energy_day_summary_t;
+
+/**
+ * @brief Compute Today / This Week / This Month / This Year kWh totals and
+ *        return up to max_days recent daily records (oldest to newest).
+ */
+void meter_log_get_energy_totals(float *out_today, float *out_week,
+                                 float *out_month, float *out_year,
+                                 energy_day_summary_t *out_days,
+                                 size_t max_days, size_t *out_day_count);
 
 #ifdef __cplusplus
 }

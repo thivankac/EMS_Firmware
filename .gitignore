@@ -1,5 +1,6 @@
 # Clavda device secrets (token & job key)
 main/clavda_device.h
+main/clavda_EMS-*.h
 
 # macOS
 .DS_Store

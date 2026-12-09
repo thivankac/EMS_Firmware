@@ -9,11 +9,13 @@
 #include "freertos/semphr.h"
 #include <string.h>
 
-#define CFG_NVS_NS  "ems_cfg"
-#define CFG_NVS_KEY "cfg_v1"
+#define CFG_NVS_NS   "ems_cfg"
+#define CFG_NVS_KEY  "cfg_v1"
+#define OCPP_NVS_KEY "ocpp_v1"
 
 static SemaphoreHandle_t s_lock = NULL;
 static app_config_t s_cfg;
+static ocpp_config_t s_ocpp;
 
 static void set_defaults(app_config_t *c)
 {
@@ -55,6 +57,27 @@ static void clamp_config(app_config_t *c)
     if (c->tz_str[0] == '\0') strncpy(c->tz_str, "IST-5:30", sizeof(c->tz_str) - 1);
 }
 
+static void set_ocpp_defaults(ocpp_config_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->enabled          = false;
+    o->url[0]           = '\0';
+    strncpy(o->cp_id, "EMS-ESP32-01", sizeof(o->cp_id) - 1);
+    o->auth_key[0]      = '\0';
+    o->heartbeat_s      = 60;
+    o->meter_interval_s = 15;
+}
+
+static void clamp_ocpp(ocpp_config_t *o)
+{
+    o->url[sizeof(o->url) - 1] = '\0';
+    o->cp_id[sizeof(o->cp_id) - 1] = '\0';
+    o->auth_key[sizeof(o->auth_key) - 1] = '\0';
+    if (o->cp_id[0] == '\0') strncpy(o->cp_id, "EMS-ESP32-01", sizeof(o->cp_id) - 1);
+    if (o->heartbeat_s < 5 || o->heartbeat_s > 3600) o->heartbeat_s = 60;
+    if (o->meter_interval_s < 5 || o->meter_interval_s > 3600) o->meter_interval_s = 15;
+}
+
 esp_err_t app_config_init(void)
 {
     if (!s_lock) {
@@ -70,6 +93,7 @@ esp_err_t app_config_init(void)
     if (err != ESP_OK) return err;
 
     set_defaults(&s_cfg);
+    set_ocpp_defaults(&s_ocpp);
     nvs_handle_t h;
     if (nvs_open(CFG_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         size_t sz = sizeof(s_cfg);
@@ -77,6 +101,12 @@ esp_err_t app_config_init(void)
             clamp_config(&s_cfg);
         } else {
             set_defaults(&s_cfg);
+        }
+        size_t osz = sizeof(s_ocpp);
+        if (nvs_get_blob(h, OCPP_NVS_KEY, &s_ocpp, &osz) == ESP_OK && osz == sizeof(s_ocpp)) {
+            clamp_ocpp(&s_ocpp);
+        } else {
+            set_ocpp_defaults(&s_ocpp);
         }
         nvs_close(h);
     }
@@ -118,4 +148,34 @@ esp_err_t app_config_reset(void)
     app_config_t def;
     set_defaults(&def);
     return app_config_set(&def);
+}
+
+void app_config_ocpp_get(ocpp_config_t *out)
+{
+    if (!out) return;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    *out = s_ocpp;
+    if (s_lock) xSemaphoreGive(s_lock);
+}
+
+esp_err_t app_config_ocpp_set(const ocpp_config_t *cfg)
+{
+    if (!cfg) return ESP_ERR_INVALID_ARG;
+    ocpp_config_t clean = *cfg;
+    clamp_ocpp(&clean);
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(CFG_NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+
+    err = nvs_set_blob(h, OCPP_NVS_KEY, &clean, sizeof(clean));
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+
+    if (err == ESP_OK) {
+        if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_ocpp = clean;
+        if (s_lock) xSemaphoreGive(s_lock);
+    }
+    return err;
 }

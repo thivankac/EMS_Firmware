@@ -570,32 +570,37 @@ static esp_err_t handle_web_root(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Pragma", "no-cache");
     httpd_resp_sendstr_chunk(req,
         "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>EMS Log Manager</title>"
+        "<title>EMS Control &amp; Log Manager</title>"
         "<style>"
-        "*{box-sizing:border-box}body{font-family:system-ui,sans-serif;max-width:1120px;margin:20px auto;padding:0 16px;background:#0b1120;color:#e2e8f0}"
-        ".hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:16px}"
-        "h1{color:#fbbf24;margin:0;font-size:24px} h2{color:#fbbf24;margin:0 0 12px;font-size:16px}"
-        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:16px}"
-        ".stat{background:#1e293b;padding:12px 14px;border-radius:10px;border:1px solid #334155}"
-        ".stat .lbl{font-size:11px;text-transform:uppercase;color:#94a3b8;letter-spacing:.05em}"
-        ".stat .val{font-size:18px;font-weight:700;margin-top:4px;color:#f8fafc}"
-        ".bar{height:5px;background:#334155;border-radius:4px;margin-top:8px;overflow:hidden}"
-        ".bar>div{height:100%;background:#3b82f6}"
-        ".tabs{display:flex;gap:8px;margin-bottom:16px;border-bottom:1px solid #334155;padding-bottom:10px;flex-wrap:wrap}"
-        ".tab{padding:8px 14px;border-radius:8px;background:#1e293b;color:#cbd5e1;cursor:pointer;border:1px solid #334155;font-weight:600;font-size:13px}"
-        ".tab.act{background:#2563eb;color:#fff;border-color:#2563eb}"
+        "*{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;max-width:1180px;margin:20px auto;padding:0 16px;"
+        "background:radial-gradient(circle at top,#16223b 0%,#090e1a 60%);color:#e2e8f0;min-height:100vh}"
+        ".hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px;"
+        "padding:14px 18px;background:rgba(30,41,59,.75);border:1px solid #334155;border-radius:14px;backdrop-filter:blur(8px)}"
+        "h1{color:#fbbf24;margin:0;font-size:22px;letter-spacing:-.02em} h2{color:#fbbf24;margin:0 0 12px;font-size:15px;font-weight:700}"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:14px}"
+        ".stat{background:linear-gradient(180deg,#1e293b,#172033);padding:13px 15px;border-radius:12px;border:1px solid #334155;box-shadow:0 4px 14px rgba(0,0,0,.22)}"
+        ".c-pwr{border-top:3px solid #f59e0b} .c-v{border-top:3px solid #3b82f6} .c-hz{border-top:3px solid #06b6d4} .c-bat{border-top:3px solid #10b981}"
+        ".stat .lbl{font-size:11px;text-transform:uppercase;color:#94a3b8;letter-spacing:.06em;display:flex;align-items:center;gap:6px}"
+        ".stat .val{font-size:18px;font-weight:700;margin-top:5px;color:#f8fafc} .sub{font-size:12px;color:#94a3b8;margin-top:3px}"
+        ".dot{width:8px;height:8px;border-radius:50%;display:inline-block} .dok{background:#10b981;box-shadow:0 0 8px #10b981} .dno{background:#ef4444;box-shadow:0 0 8px #ef4444}"
+        ".bar{height:6px;background:#0f172a;border-radius:4px;margin-top:8px;overflow:hidden}"
+        ".bar>div{height:100%;background:linear-gradient(90deg,#3b82f6,#06b6d4)}"
+        ".tabs{display:flex;gap:8px;margin-bottom:16px;background:#11192c;padding:6px;border-radius:12px;border:1px solid #263349;flex-wrap:wrap}"
+        ".tab{padding:8px 15px;border-radius:8px;background:transparent;color:#94a3b8;cursor:pointer;border:none;font-weight:600;font-size:13px;transition:.15s}"
+        ".tab:hover{color:#e2e8f0;background:#1e293b} .tab.act{background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;box-shadow:0 2px 10px rgba(37,99,235,.4)}"
         ".pane{display:none} .pane.act{display:block}"
         ".split{display:grid;grid-template-columns:340px 1fr;gap:16px}"
         "@media(max-width:860px){.split{grid-template-columns:1fr}}"
-        ".card{background:#1e293b;padding:16px;border-radius:10px;border:1px solid #334155}"
+        ".card{background:rgba(30,41,59,.88);padding:16px;border-radius:12px;border:1px solid #334155;box-shadow:0 6px 20px rgba(0,0,0,.25)}"
         "pre{background:#020617;padding:12px;border-radius:8px;overflow:auto;max-height:460px;font-size:12px;line-height:1.5;color:#cbd5e1;margin:0;white-space:pre-wrap}"
-        "table{width:100%;border-collapse:collapse;font-size:13px} th,td{text-align:left;padding:8px 6px;border-bottom:1px solid #334155}"
-        "tr.sel{background:#0f172a}"
-        "a.btn,button.btn{display:inline-block;padding:5px 10px;border-radius:6px;text-decoration:none;font-weight:600;font-size:12px;background:#2563eb;color:#fff;border:none;cursor:pointer}"
-        "a.sec,button.sec{background:#334155;color:#e2e8f0} a.red{background:#dc2626} .fbtn.act{background:#f59e0b;color:#0f172a}"
-        ".bdg{display:inline-block;padding:2px 7px;border-radius:4px;font-size:11px;font-weight:700}"
+        "table{width:100%;border-collapse:collapse;font-size:13px} th{position:sticky;top:0;background:#162032;color:#94a3b8;font-size:11px;text-transform:uppercase;letter-spacing:.04em}"
+        "th,td{text-align:left;padding:8px;border-bottom:1px solid #263349} tbody tr:hover{background:rgba(51,65,85,.35)}"
+        "tr.sel{background:rgba(37,99,235,.18)}"
+        "a.btn,button.btn{display:inline-block;padding:6px 11px;border-radius:7px;text-decoration:none;font-weight:600;font-size:12px;background:#2563eb;color:#fff;border:none;cursor:pointer;transition:.15s}"
+        "a.btn:hover,button.btn:hover{filter:brightness(1.12)} a.sec,button.sec{background:#334155;color:#e2e8f0} a.red{background:#dc2626} .fbtn.act,.pbtn.act{background:#f59e0b;color:#0f172a}"
+        ".bdg{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:700}"
         ".bERR{background:#7f1d1d;color:#fecaca} .bWARN{background:#78350f;color:#fde68a} .bINFO{background:#064e3b;color:#a7f3d0}"
-        ".inp{width:100%;margin-top:6px;padding:6px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#e2e8f0}"
+        ".inp{width:100%;margin-top:6px;padding:7px 9px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0}"
         ".rowh{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px}"
         "</style></head><body>");
 
@@ -627,37 +632,41 @@ static esp_err_t handle_web_root(httpd_req_t *req)
     bool mok = (energy_meter_get(&ms) && ms.valid);
     battery_info_t bat;
     bool bok = (battery_get_info(&bat) == ESP_OK);
-    char live[768];
+    char live[1024];
+    const char *dot = (mok && ms.mains_present) ? "dok" : "dno";
     if (mok) {
         if (ac.phase_count == 1) {
             snprintf(live, sizeof(live),
                 "<div class='grid' id='liveBar'>"
-                "<div class='stat'><div class='lbl'>Live Power (%s)</div><div class='val'>%lu W</div></div>"
-                "<div class='stat'><div class='lbl'>Voltage / Current</div><div class='val' style='font-size:15px'>%.1f V &nbsp;|&nbsp; %.2f A</div></div>"
-                "<div class='stat'><div class='lbl'>Freq / PF</div><div class='val' style='font-size:15px'>%.2f Hz &nbsp;|&nbsp; PF %.2f</div></div>"
-                "<div class='stat'><div class='lbl'>Battery &amp; Mode</div><div class='val' style='font-size:14px'>%.0f%% (%.2fV) &nbsp;|&nbsp; %s</div></div>"
+                "<div class='stat c-pwr'><div class='lbl'><span class='dot %s'></span>Live Power (%s)</div><div class='val'>%lu W</div><div class='sub'>Total: %.2f kWh</div></div>"
+                "<div class='stat c-v'><div class='lbl'>Phase A (1-Phase)</div><div class='val'>%.1f V</div><div class='sub'>Current: %.2f A</div></div>"
+                "<div class='stat c-hz'><div class='lbl'>Grid Quality</div><div class='val'>%.2f Hz</div><div class='sub'>Power Factor: %.2f</div></div>"
+                "<div class='stat c-bat'><div class='lbl'>Battery &amp; Mode</div><div class='val'>%.0f%% (%.2fV)</div><div class='sub'>%s &nbsp;|&nbsp; %s Mode</div></div>"
                 "</div>",
-                ms.mains_present ? "Mains OK" : "No Mains", (unsigned long)ms.data.total_active_power_w,
+                dot, ms.mains_present ? "Mains OK" : "No Mains", (unsigned long)ms.data.total_active_power_w, ms.data.total_energy_kwh,
                 ms.data.voltage_a, ms.data.current_a, ms.data.voltage_frequency, ms.data.power_factor_total,
-                bok ? bat.soc : 0.0f, bok ? bat.voltage : 0.0f, ems_is_eco_mode() ? "Eco" : "Normal");
+                bok ? bat.soc : 0.0f, bok ? bat.voltage : 0.0f,
+                bok ? battery_state_str(bat.state) : "-", ems_is_eco_mode() ? "Eco" : "Normal");
         } else {
             snprintf(live, sizeof(live),
                 "<div class='grid' id='liveBar'>"
-                "<div class='stat'><div class='lbl'>Live Power (%s)</div><div class='val'>%lu W</div></div>"
-                "<div class='stat'><div class='lbl'>Voltages (Va/Vb/Vc)</div><div class='val' style='font-size:14px'>%.1f / %.1f / %.1f V</div></div>"
-                "<div class='stat'><div class='lbl'>Freq / PF</div><div class='val' style='font-size:15px'>%.2f Hz &nbsp;|&nbsp; PF %.2f</div></div>"
-                "<div class='stat'><div class='lbl'>Battery &amp; Mode</div><div class='val' style='font-size:14px'>%.0f%% (%.2fV) &nbsp;|&nbsp; %s</div></div>"
+                "<div class='stat c-pwr'><div class='lbl'><span class='dot %s'></span>Live Power (%s)</div><div class='val'>%lu W</div><div class='sub'>Total: %.2f kWh</div></div>"
+                "<div class='stat c-v'><div class='lbl'>Voltages &amp; Currents</div><div class='val' style='font-size:14px'>%.1f / %.1f / %.1f V</div><div class='sub'>%.2f / %.2f / %.2f A</div></div>"
+                "<div class='stat c-hz'><div class='lbl'>Grid Quality</div><div class='val'>%.2f Hz</div><div class='sub'>Power Factor: %.2f</div></div>"
+                "<div class='stat c-bat'><div class='lbl'>Battery &amp; Mode</div><div class='val'>%.0f%% (%.2fV)</div><div class='sub'>%s &nbsp;|&nbsp; %s Mode</div></div>"
                 "</div>",
-                ms.mains_present ? "Mains OK" : "No Mains", (unsigned long)ms.data.total_active_power_w,
+                dot, ms.mains_present ? "Mains OK" : "No Mains", (unsigned long)ms.data.total_active_power_w, ms.data.total_energy_kwh,
                 ms.data.voltage_a, ms.data.voltage_b, ms.data.voltage_c,
+                ms.data.current_a, ms.data.current_b, ms.data.current_c,
                 ms.data.voltage_frequency, ms.data.power_factor_total,
-                bok ? bat.soc : 0.0f, bok ? bat.voltage : 0.0f, ems_is_eco_mode() ? "Eco" : "Normal");
+                bok ? bat.soc : 0.0f, bok ? bat.voltage : 0.0f,
+                bok ? battery_state_str(bat.state) : "-", ems_is_eco_mode() ? "Eco" : "Normal");
         }
     } else {
         snprintf(live, sizeof(live),
             "<div class='grid' id='liveBar'>"
-            "<div class='stat'><div class='lbl'>Live Meter</div><div class='val' style='font-size:15px'>Waiting for meter...</div></div>"
-            "<div class='stat'><div class='lbl'>Battery &amp; Mode</div><div class='val' style='font-size:14px'>%.0f%% (%.2fV) &nbsp;|&nbsp; %s</div></div>"
+            "<div class='stat c-pwr'><div class='lbl'><span class='dot dno'></span>Live Meter</div><div class='val' style='font-size:15px'>Waiting for meter...</div></div>"
+            "<div class='stat c-bat'><div class='lbl'>Battery &amp; Mode</div><div class='val'>%.0f%% (%.2fV)</div><div class='sub'>%s Mode</div></div>"
             "</div>",
             bok ? bat.soc : 0.0f, bok ? bat.voltage : 0.0f, ems_is_eco_mode() ? "Eco" : "Normal");
     }
@@ -983,10 +992,11 @@ static bool check_pin(httpd_req_t *req)
 }
 
 static esp_err_t handle_dl_idf(httpd_req_t *req)    { return send_download(req, IDF_LOG_PATH, "idf_err.log"); }
-static esp_err_t handle_dl_energy(httpd_req_t *req) { return send_download(req, ENERGY_DAILY_CSV_PATH, "EMS_energy_daily.csv"); }
+static esp_err_t handle_dl_energy(httpd_req_t *req) { meter_log_flush(); return send_download(req, ENERGY_DAILY_CSV_PATH, "EMS_energy_daily.csv"); }
 
 static esp_err_t handle_dl_csv(httpd_req_t *req)
 {
+    meter_log_flush();
     char d[16] = {0};
     if (!get_query_date(req, d, sizeof(d)) || !is_valid_date_str(d)) {
         return send_download(req, METER_CSV_PATH, "meter.csv");

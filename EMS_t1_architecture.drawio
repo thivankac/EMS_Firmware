@@ -1,0 +1,174 @@
+<mxfile host="65bd71144e">
+    <diagram id="ems-arch" name="EMS_t1 System Architecture">
+        <mxGraphModel dx="392" dy="431" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="900" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="title1" parent="1" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=20;fontStyle=1;fontColor=#1A202C;" value="EMS_t1 (ESP32-S3) — Hardware, Firmware &amp; OCPP 1.6J Architecture" vertex="1">
+                    <mxGeometry height="40" width="760" x="320" y="20" as="geometry"/>
+                </mxCell>
+                <mxCell id="mcu" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;strokeWidth=2;fontSize=13;align=left;spacingLeft=12;spacingRight=12;" value="&lt;b&gt;ESP32-S3 MCU (EMS_t1)&lt;/b&gt;&lt;br&gt;&lt;hr&gt;• main.c (CLI, Faults, Eco Mode, 2s/5s Loops)&lt;br&gt;• app_config.c (NVS: cfg_v1, ocpp_v1)&lt;br&gt;• meter_log.c &amp;amp; log_manager.c (SPIFFS)&lt;br&gt;• ocpp_client.cpp (OCPP 1.6J WS/WSS)&lt;br&gt;• can_bus.c (TWAI 500 kbps)&lt;br&gt;• ems_dash.c &amp;amp; ClavdaOTA" vertex="1">
+                    <mxGeometry height="230" width="380" x="500" y="240" as="geometry"/>
+                </mxCell>
+                <mxCell id="meter" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=12;" value="&lt;b&gt;JSY-MK-333G Energy Meter&lt;/b&gt;&lt;br&gt;UART (TX: GPIO 15, RX: GPIO 7)&lt;br&gt;Rail: EM_3V3 (GPIO 17)&lt;br&gt;3-Phase / 1-Phase V, I, W, kWh, PF, Hz" vertex="1">
+                    <mxGeometry height="90" width="280" x="70" y="120" as="geometry"/>
+                </mxCell>
+                <mxCell id="bat" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=12;" value="&lt;b&gt;18650 Battery &amp;amp; Charger&lt;/b&gt;&lt;br&gt;ADC: GPIO 4 | CHRG: GPIO 5 | STDBY: GPIO 6&lt;br&gt;SoC %, Mains-Loss Backup &amp;amp; Deep Sleep" vertex="1">
+                    <mxGeometry height="80" width="280" x="70" y="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="ui" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF2CC;strokeColor=#D6B656;fontSize=12;" value="&lt;b&gt;OLED SSD1306 &amp;amp; Local I/O&lt;/b&gt;&lt;br&gt;I2C (SDA: GPIO 42, SCL: GPIO 2)&lt;br&gt;LED: GPIO 1 | Buzzer: GPIO 16 | K1: GPIO 40" vertex="1">
+                    <mxGeometry height="80" width="280" x="70" y="370" as="geometry"/>
+                </mxCell>
+                <mxCell id="rails" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F8CECC;strokeColor=#B85450;fontSize=12;" value="&lt;b&gt;Switchable Power Rails&lt;/b&gt;&lt;br&gt;CAN485_5V: GPIO 13 | EM_3V3: GPIO 17&lt;br&gt;PCIE_3V3: GPIO 12 | RLY1: 38 | RLY2: 39" vertex="1">
+                    <mxGeometry height="80" width="280" x="70" y="490" as="geometry"/>
+                </mxCell>
+                <mxCell id="ocpp" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=12;" value="&lt;b&gt;OCPP 1.6J CSMS Server&lt;/b&gt;&lt;br&gt;ws:// or wss:// (Subprotocol: ocpp1.6)&lt;br&gt;Boot, Heartbeat, MeterValues, Status,&lt;br&gt;SetChargingProfile, RemoteStart/Stop" vertex="1">
+                    <mxGeometry height="100" width="300" x="1020" y="100" as="geometry"/>
+                </mxCell>
+                <mxCell id="clavda" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=12;" value="&lt;b&gt;Wi-Fi / Web UI / ClavdaOTA&lt;/b&gt;&lt;br&gt;Wi-Fi STA + Setup AP (192.168.4.1)&lt;br&gt;HTTP Log Viewer (:8080)&lt;br&gt;Clavda Dashboard &amp;amp; Remote CLI" vertex="1">
+                    <mxGeometry height="90" width="300" x="1020" y="230" as="geometry"/>
+                </mxCell>
+                <mxCell id="can" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFE6CC;strokeColor=#D79B00;fontSize=12;" value="&lt;b&gt;CAN Bus (TWAI @ 500 kbps)&lt;/b&gt;&lt;br&gt;TX: GPIO 11 | RX: GPIO 10 | Rail: CAN485_5V&lt;br&gt;0x300-0x303: EMS &amp;amp; Battery Telemetry (2s)&lt;br&gt;0x304: OCPP Smart Charging Limit (A / W)" vertex="1">
+                    <mxGeometry height="100" width="300" x="1020" y="350" as="geometry"/>
+                </mxCell>
+                <mxCell id="evse" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F5F5F5;strokeColor=#666666;fontSize=12;" value="&lt;b&gt;Downstream EVSE / Inverter / Analyzer&lt;/b&gt;&lt;br&gt;Reads 0x300-0x304, obeys OCPP limit" vertex="1">
+                    <mxGeometry height="60" width="300" x="1020" y="480" as="geometry"/>
+                </mxCell>
+                <mxCell id="rs485" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFE6CC;strokeColor=#D79B00;fontSize=12;" value="&lt;b&gt;RS-485 (CN2) / 4G LTE Modem (PCIe)&lt;/b&gt;&lt;br&gt;RS-485: TX 8, RX 9 (when 4G=0)&lt;br&gt;4G PCIe: TX 21, RX 14, RST 47, WDIS 48" vertex="1">
+                    <mxGeometry height="80" width="380" x="500" y="540" as="geometry"/>
+                </mxCell>
+                <mxCell id="e1" edge="1" parent="1" source="meter" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;startArrow=classic;" target="mcu">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e2" edge="1" parent="1" source="bat" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;" target="mcu">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e3" edge="1" parent="1" source="mcu" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;startArrow=classic;" target="ui">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e4" edge="1" parent="1" source="mcu" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;" target="rails">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="210" y="460"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e5" edge="1" parent="1" source="mcu" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;startArrow=classic;strokeWidth=2;strokeColor=#9673A6;" target="ocpp">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e6" edge="1" parent="1" source="mcu" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;startArrow=classic;" target="clavda">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e7" edge="1" parent="1" source="mcu" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;startArrow=classic;strokeWidth=2;strokeColor=#D79B00;" target="can">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e8" edge="1" parent="1" source="can" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;startArrow=classic;strokeWidth=2;strokeColor=#D79B00;" target="evse">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e9" edge="1" parent="1" source="mcu" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;startArrow=classic;" target="rs485">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+    <diagram id="ocpp-flow" name="OCPP 1.6J Flow">
+        <mxGraphModel dx="1420" dy="820" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="900" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="t2" value="OCPP 1.6J &amp; CAN Smart Charging Sequence" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=20;fontStyle=1;fontColor=#1A202C;" vertex="1" parent="1">
+                    <mxGeometry x="360" y="20" width="680" height="40" as="geometry"/>
+                </mxCell>
+                <!-- Actors -->
+                <mxCell id="a1" value="&lt;b&gt;JSY-MK-333G / Battery&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=13;" vertex="1" parent="1">
+                    <mxGeometry x="80" y="90" width="200" height="50" as="geometry"/>
+                </mxCell>
+                <mxCell id="a2" value="&lt;b&gt;EMS_t1 (ocpp_client.cpp)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=13;" vertex="1" parent="1">
+                    <mxGeometry x="440" y="90" width="220" height="50" as="geometry"/>
+                </mxCell>
+                <mxCell id="a3" value="&lt;b&gt;CSMS Server (OCPP 1.6J)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=13;" vertex="1" parent="1">
+                    <mxGeometry x="820" y="90" width="220" height="50" as="geometry"/>
+                </mxCell>
+                <mxCell id="a4" value="&lt;b&gt;CAN Bus (EVSE / Inverter)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFE6CC;strokeColor=#D79B00;fontSize=13;" vertex="1" parent="1">
+                    <mxGeometry x="1140" y="90" width="200" height="50" as="geometry"/>
+                </mxCell>
+                <!-- Lifelines -->
+                <mxCell id="l1" value="" style="endArrow=none;dashed=1;html=1;strokeColor=#999999;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="180" y="140" as="sourcePoint"/>
+                        <mxPoint x="180" y="720" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="l2" value="" style="endArrow=none;dashed=1;html=1;strokeColor=#999999;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="550" y="140" as="sourcePoint"/>
+                        <mxPoint x="550" y="720" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="l3" value="" style="endArrow=none;dashed=1;html=1;strokeColor=#999999;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="930" y="140" as="sourcePoint"/>
+                        <mxPoint x="930" y="720" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="l4" value="" style="endArrow=none;dashed=1;html=1;strokeColor=#999999;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="1240" y="140" as="sourcePoint"/>
+                        <mxPoint x="1240" y="720" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <!-- Step 1: BootNotification -->
+                <mxCell id="s1" value="1. WS Connect (ocpp1.6) + BootNotification" style="endArrow=classic;html=1;strokeWidth=2;strokeColor=#6C8EBF;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="550" y="190" as="sourcePoint"/>
+                        <mxPoint x="930" y="190" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="s2" value="2. Accepted + currentTime + HeartbeatInterval" style="endArrow=classic;dashed=1;html=1;strokeWidth=2;strokeColor=#9673A6;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="930" y="240" as="sourcePoint"/>
+                        <mxPoint x="550" y="240" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="s3" value="3. StatusNotification (Available / Faulted)" style="endArrow=classic;html=1;strokeWidth=2;strokeColor=#6C8EBF;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="550" y="295" as="sourcePoint"/>
+                        <mxPoint x="930" y="295" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <!-- Step 4: MeterValues -->
+                <mxCell id="s4" value="4. Read V, I, W, Wh, PF, Hz, SoC" style="endArrow=classic;html=1;strokeWidth=2;strokeColor=#82B366;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="180" y="360" as="sourcePoint"/>
+                        <mxPoint x="550" y="360" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="s5" value="5. MeterValues (every ocpp_mv s) + Heartbeat (every ocpp_hb s)" style="endArrow=classic;html=1;strokeWidth=2;strokeColor=#6C8EBF;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="550" y="410" as="sourcePoint"/>
+                        <mxPoint x="930" y="410" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <!-- Step 6: Smart Charging -->
+                <mxCell id="s6" value="6. SetChargingProfile (Limit A / W, Phases)" style="endArrow=classic;html=1;strokeWidth=2;strokeColor=#9673A6;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="930" y="480" as="sourcePoint"/>
+                        <mxPoint x="550" y="480" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="s7" value="7. CALLRESULT: Accepted" style="endArrow=classic;dashed=1;html=1;strokeWidth=2;strokeColor=#6C8EBF;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="550" y="530" as="sourcePoint"/>
+                        <mxPoint x="930" y="530" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="s8" value="8. Broadcast CAN 0x300-0x303 (EMS) &amp; 0x304 (OCPP Limit) every 2s" style="endArrow=classic;html=1;strokeWidth=2;strokeColor=#D79B00;" edge="1" parent="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="550" y="595" as="sourcePoint"/>
+                        <mxPoint x="1240" y="595" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>

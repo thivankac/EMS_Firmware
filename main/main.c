@@ -21,7 +21,10 @@
 #include "meter_log.h"
 #include "log_manager.h"
 #include "app_config.h"
+#include "modem_4g.h"
 #include "ems_dash.h"
+#include "can_bus.h"
+#include "ocpp_client.h"
 #include <string.h>
 #include "esp_timer.h"
 #include "esp_sleep.h"
@@ -31,11 +34,11 @@
 
 // 1. Your firmware version. Change it for every build you upload: the
 //    console counts an update done once the board reports it.
-#define CLAVDA_FIRMWARE_VERSION "1.0.2"
+#define CLAVDA_FIRMWARE_VERSION "1.0.4"
 
 // 2. The library, then this board's credentials from the console.
 #include <ClavdaOTA.h>
-#include "clavda_EMS-ESP32-01.h"
+#include "clavda_EMS-ESP32-02.h"
 
 static const char *TAG = "ems";
 
@@ -506,6 +509,126 @@ static void cmd_bat(void)
     clavda_serial_printf("  STDBY Pin  : %s\n", bat.stdby_active ? "ON" : "OFF");
 }
 
+static void cmd_can(const char *args)
+{
+    while (*args == ' ') args++;
+    if (*args == '\0') {
+        can_bus_stats_t st;
+        can_bus_get_stats(&st);
+        clavda_serial_printf("--- CAN Bus (TWAI) ---\n");
+        clavda_serial_printf("  State     : %s\n", st.state_str);
+        clavda_serial_printf("  Bitrate   : %lu kbps\n", (unsigned long)st.bitrate_kbps);
+        clavda_serial_printf("  Broadcast : %s (0x300-0x303)\n", st.tx_broadcast ? "ON" : "OFF");
+        clavda_serial_printf("  RX Mon    : %s\n", st.rx_monitor ? "ON" : "OFF");
+        clavda_serial_printf("  TX OK/Fail: %lu / %lu\n", (unsigned long)st.tx_ok, (unsigned long)st.tx_fail);
+        clavda_serial_printf("  RX OK/Err : %lu / %lu\n", (unsigned long)st.rx_ok, (unsigned long)st.bus_errors);
+        return;
+    }
+
+    if (strncmp(args, "mon ", 4) == 0) {
+        bool en = (strcmp(args + 4, "on") == 0);
+        can_bus_set_monitor(en);
+        clavda_serial_printf("CAN RX monitor -> %s\n", en ? "ON" : "OFF");
+    } else if (strncmp(args, "tx ", 3) == 0) {
+        bool en = (strcmp(args + 3, "on") == 0);
+        can_bus_set_broadcast(en);
+        clavda_serial_printf("CAN EMS broadcast -> %s\n", en ? "ON" : "OFF");
+    } else if (strncmp(args, "speed ", 6) == 0) {
+        uint32_t kbps = (uint32_t)atoi(args + 6);
+        esp_err_t err = can_bus_set_bitrate(kbps);
+        if (err == ESP_OK) {
+            clavda_serial_printf("CAN bitrate -> %lu kbps\n", (unsigned long)kbps);
+        } else {
+            clavda_serial_printf("Invalid CAN bitrate (use 125, 250, 500, 1000)\n");
+        }
+    } else if (strncmp(args, "send ", 5) == 0) {
+        const char *p = args + 5;
+        char *end = NULL;
+        uint32_t id = (uint32_t)strtoul(p, &end, 16);
+        if (end == p) {
+            clavda_serial_printf("Usage: can send <hex_id> [b0 b1 ... b7]\n");
+            return;
+        }
+        uint8_t data[8] = {0};
+        uint8_t dlc = 0;
+        p = end;
+        while (*p && dlc < 8) {
+            while (*p == ' ') p++;
+            if (!*p) break;
+            data[dlc++] = (uint8_t)strtoul(p, &end, 16);
+            if (end == p) break;
+            p = end;
+        }
+        esp_err_t err = can_bus_send(id, data, dlc);
+        clavda_serial_printf("CAN TX 0x%03lX [%u]: %s\n",
+                             (unsigned long)id, (unsigned)dlc,
+                             err == ESP_OK ? "OK" : esp_err_to_name(err));
+    } else {
+        clavda_serial_printf("Usage: can | can send <id> [bytes...] | can mon <on|off> | can tx <on|off> | can speed <125|250|500|1000>\n");
+    }
+}
+
+static void cmd_ocpp(const char *args)
+{
+    while (*args == ' ') args++;
+    ocpp_config_t ocfg;
+    app_config_ocpp_get(&ocfg);
+
+    if (*args == '\0') {
+        ocpp_status_t st;
+        ocpp_client_get_status(&st);
+        clavda_serial_printf("--- OCPP 1.6J ---\n");
+        clavda_serial_printf("  Enabled   : %s | Connected: %s | Boot: %s\n",
+                             ocfg.enabled ? "YES" : "NO",
+                             st.connected ? "YES" : "NO",
+                             st.boot_accepted ? "Accepted" : "Pending");
+        clavda_serial_printf("  URL       : %s\n", ocfg.url[0] ? ocfg.url : "(not set)");
+        clavda_serial_printf("  CP ID     : %s\n", ocfg.cp_id);
+        clavda_serial_printf("  Status    : %s (%s) | TxID: %ld\n",
+                             st.last_status, st.last_error, (long)st.active_tx_id);
+        if (st.profile_active) {
+            clavda_serial_printf("  Limit     : %.1f A / %.0f W (%uP)\n",
+                                 st.limit_amps, st.limit_watts, (unsigned)st.limit_phases);
+        } else {
+            clavda_serial_printf("  Limit     : Unlimited (no active profile)\n");
+        }
+        clavda_serial_printf("  Msgs TX/RX: %lu / %lu\n",
+                             (unsigned long)st.tx_msgs, (unsigned long)st.rx_msgs);
+        return;
+    }
+
+    if (strcmp(args, "start") == 0) {
+        ocfg.enabled = true;
+        app_config_ocpp_set(&ocfg);
+        ocpp_client_reconnect();
+        clavda_serial_printf("OCPP -> ENABLED\n");
+    } else if (strcmp(args, "stop") == 0) {
+        ocfg.enabled = false;
+        app_config_ocpp_set(&ocfg);
+        ocpp_client_reconnect();
+        clavda_serial_printf("OCPP -> DISABLED\n");
+    } else if (strcmp(args, "reconnect") == 0) {
+        ocpp_client_reconnect();
+        clavda_serial_printf("OCPP reconnecting...\n");
+    } else if (strcmp(args, "mv") == 0) {
+        esp_err_t err = ocpp_client_send_meter_values();
+        clavda_serial_printf("OCPP MeterValues -> %s\n", esp_err_to_name(err));
+    } else if (strcmp(args, "hb") == 0) {
+        esp_err_t err = ocpp_client_send_heartbeat();
+        clavda_serial_printf("OCPP Heartbeat -> %s\n", esp_err_to_name(err));
+    } else if (strncmp(args, "tx start", 8) == 0) {
+        const char *tag = args + 8;
+        while (*tag == ' ') tag++;
+        esp_err_t err = ocpp_client_start_tx(*tag ? tag : "EMS-LOCAL");
+        clavda_serial_printf("OCPP StartTransaction -> %s\n", esp_err_to_name(err));
+    } else if (strcmp(args, "tx stop") == 0) {
+        esp_err_t err = ocpp_client_stop_tx("Local");
+        clavda_serial_printf("OCPP StopTransaction -> %s\n", esp_err_to_name(err));
+    } else {
+        clavda_serial_printf("Usage: ocpp | ocpp start|stop|reconnect|mv|hb | ocpp tx start [tag] | ocpp tx stop\n");
+    }
+}
+
 static void cmd_help(void)
 {
     clavda_serial_printf("=== EMS Commands ===\n");
@@ -525,6 +648,8 @@ static void cmd_help(void)
     clavda_serial_printf("  rails                          - Show power rail states\n");
     clavda_serial_printf("  rail <em|can485|pcie> <on|off> - Switch power rail\n");
     clavda_serial_printf("  rs485 <text>                   - Send text over RS-485\n");
+    clavda_serial_printf("  can [send|mon|tx|speed]        - CAN bus status & control\n");
+    clavda_serial_printf("  ocpp [start|stop|mv|hb|tx]     - OCPP 1.6J status & control\n");
     clavda_serial_printf("  page <1|2|3>                   - Switch OLED page\n");
     clavda_serial_printf("  wifi <ssid> <pass>             - Save Wi-Fi & reconnect\n");
     clavda_serial_printf("  wifi portal                    - Start 192.168.4.1 setup AP\n");
@@ -576,13 +701,35 @@ static void cmd_config(void)
     clavda_serial_printf("  eco_delay=%us | sleep_soc=%u%% | sleep_wake=%us | csv_int=%us | beep=%u\n",
                          (unsigned)c.eco_delay_s, (unsigned)c.sleep_soc, (unsigned)c.sleep_wake_s,
                          (unsigned)c.csv_interval_s, (unsigned)c.beep_on_fault);
+    ocpp_config_t oc;
+    app_config_ocpp_get(&oc);
+    clavda_serial_printf("  ocpp_en=%u | ocpp_id=%s | ocpp_hb=%us | ocpp_mv=%us\n",
+                         (unsigned)oc.enabled, oc.cp_id,
+                         (unsigned)oc.heartbeat_s, (unsigned)oc.meter_interval_s);
+    clavda_serial_printf("  ocpp_url=%s\n", oc.url[0] ? oc.url : "(not set)");
 }
 
 static void cmd_set(const char *args)
 {
-    char key[20] = {0}, val[32] = {0};
-    if (sscanf(args, "%19s %31[^\n]", key, val) < 2) {
-        clavda_serial_printf("Keys: loc, phase(1|3), ov, uv, oc, bat_low, bat_crit, eco_delay, sleep_soc, sleep_wake, csv_int, tariff, beep(0|1), tz\n");
+    char key[20] = {0}, val[128] = {0};
+    if (sscanf(args, "%19s %127[^\n]", key, val) < 2) {
+        clavda_serial_printf("Keys: loc, phase(1|3), ov, uv, oc, bat_low, bat_crit, eco_delay, sleep_soc, sleep_wake, csv_int, tariff, beep(0|1), tz, ocpp_en(0|1), ocpp_url, ocpp_id, ocpp_key, ocpp_hb, ocpp_mv\n");
+        return;
+    }
+    if (strncmp(key, "ocpp_", 5) == 0) {
+        ocpp_config_t oc;
+        app_config_ocpp_get(&oc);
+        if      (strcmp(key, "ocpp_en") == 0)  oc.enabled = (atoi(val) != 0);
+        else if (strcmp(key, "ocpp_url") == 0) { strncpy(oc.url, val, sizeof(oc.url) - 1); oc.url[sizeof(oc.url) - 1] = '\0'; }
+        else if (strcmp(key, "ocpp_id") == 0)  { strncpy(oc.cp_id, val, sizeof(oc.cp_id) - 1); oc.cp_id[sizeof(oc.cp_id) - 1] = '\0'; }
+        else if (strcmp(key, "ocpp_key") == 0) { strncpy(oc.auth_key, val, sizeof(oc.auth_key) - 1); oc.auth_key[sizeof(oc.auth_key) - 1] = '\0'; }
+        else if (strcmp(key, "ocpp_hb") == 0)  oc.heartbeat_s = (uint16_t)atoi(val);
+        else if (strcmp(key, "ocpp_mv") == 0)  oc.meter_interval_s = (uint16_t)atoi(val);
+        else { clavda_serial_printf("Unknown key: %s\n", key); return; }
+        app_config_ocpp_set(&oc);
+        ocpp_client_reconnect();
+        log_mgr_event(LOG_LVL_INFO, "CFG", "CLI set %s", key);
+        clavda_serial_printf("Saved %s\n", key);
         return;
     }
     app_config_t c;
@@ -755,6 +902,14 @@ static void onMessage(const char *line, size_t len, void *user)
         board_beep(100);
         log_mgr_event(LOG_LVL_INFO, "BUZZ", "Buzzer beep (CLI)");
         clavda_serial_printf("Beep!\n");
+    } else if (strcmp(line, "can") == 0) {
+        cmd_can("");
+    } else if (strncmp(line, "can ", 4) == 0) {
+        cmd_can(line + 4);
+    } else if (strcmp(line, "ocpp") == 0) {
+        cmd_ocpp("");
+    } else if (strncmp(line, "ocpp ", 5) == 0) {
+        cmd_ocpp(line + 5);
     } else if (strcmp(line, "energy") == 0) {
         cmd_energy();
     } else if (strcmp(line, "config") == 0) {
@@ -765,6 +920,7 @@ static void onMessage(const char *line, size_t len, void *user)
         cmd_set("");
     } else if (strcmp(line, "reboot") == 0) {
         clavda_serial_printf("Rebooting...\n");
+        meter_log_flush();
         vTaskDelay(pdMS_TO_TICKS(200));
         esp_restart();
     } else {
@@ -883,6 +1039,7 @@ static void check_ems_fault_events(bool meter_ok, const energy_meter_snapshot_t 
 /* Shut down peripherals and enter ESP32-S3 Deep Sleep; wake on CHRG_N/STDBY_N LOW or timer */
 static void enter_deep_sleep_mode(uint16_t wake_s)
 {
+    meter_log_flush();
     ssd1306_set_power(false);
     esp_wifi_stop();
     board_rails_all_off();
@@ -995,7 +1152,10 @@ void app_main(void)
     }
 
     xTaskCreate(heartbeat_task,  "heartbeat",  3072, NULL, 3, NULL);
+#if !EMS_ENABLE_4G_MODEM
     ESP_ERROR_CHECK(rs485_port_init(9600));
+#endif
+    ESP_ERROR_CHECK(can_bus_init(500));
     ESP_ERROR_CHECK(meter_log_init());
     ESP_ERROR_CHECK(log_manager_init());
     log_mgr_event(LOG_LVL_INFO, "BOOT", "FW v%s started (reset: %s)",
@@ -1008,6 +1168,8 @@ void app_main(void)
     // 3. Join Wi-Fi via wifi_app (loads credentials from NVS, falls back to
     //    http://192.168.4.1 Setup AP if disconnected for 20s or K1 held 3s).
     ESP_ERROR_CHECK(wifi_app_init());
+    ESP_ERROR_CHECK(ocpp_client_init());
+    ESP_ERROR_CHECK(modem_4g_init());
     log_manager_start_web();
 
     // 4. Connect to Clavda. False means device credential header is missing.
@@ -1042,12 +1204,24 @@ void app_main(void)
         }
         prev_monitors = cur_monitors;
 
+        app_config_t cfg;
+        app_config_get(&cfg);
         if (now - lastDash >= pdMS_TO_TICKS(2000)) {
             lastDash = now;
             ems_dash_update();
+
+            energy_meter_snapshot_t sc = {0};
+            energy_meter_get(&sc);
+            battery_info_t bat = {0};
+            battery_get_info(&bat);
+            uint8_t relay_mask = (board_relay_get(BOARD_RELAY_1) ? 0x01 : 0x00) |
+                                 (board_relay_get(BOARD_RELAY_2) ? 0x02 : 0x00);
+            can_bus_publish_ems(&sc, &bat, s_eco_mode, cfg.phase_count, relay_mask);
+            ocpp_status_t ost = {0};
+            ocpp_client_get_status(&ost);
+            can_bus_publish_ocpp(ost.profile_active, ost.limit_amps, ost.limit_watts,
+                                 ost.limit_phases, ost.active_tx_id);
         }
-        app_config_t cfg;
-        app_config_get(&cfg);
         if (now - lastCsv >= pdMS_TO_TICKS((uint32_t)cfg.csv_interval_s * 1000U)) {
             lastCsv = now;
             energy_meter_snapshot_t sc;
@@ -1062,6 +1236,7 @@ void app_main(void)
             bool meter_ok = (energy_meter_get(&s) && s.valid);
             check_ems_fault_events(meter_ok, &s, &cfg);
             manage_outage_power(meter_ok, &s, &cfg);
+            modem_4g_poll(wifi_app_is_connected(), s_eco_mode);
 
             if (s_log_pipe) {
                 char up[32];

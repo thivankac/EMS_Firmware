@@ -153,10 +153,37 @@ static void update_daily_energy_locked(uint32_t uptime_s, const char *today, con
         s_day_peak_w = jsy->data.total_active_power_w;
     }
 
-    if (uptime_s - s_day_last_flush_s >= 60U) {
+    if (uptime_s - s_day_last_flush_s >= 900U) { /* Flush every 15 min to reduce flash wear */
         flush_daily_energy_locked();
         s_day_last_flush_s = uptime_s;
     }
+}
+
+/* RAM batch buffer for meter.csv (flushed every 60s or when full) */
+static char     s_csv_buf[1536];
+static size_t   s_csv_buf_len = 0;
+static uint32_t s_csv_last_flush_s = 0;
+
+static esp_err_t write_header_if_empty(void);
+
+static void flush_csv_buf_locked(void)
+{
+    if (s_csv_buf_len == 0) return;
+
+    struct stat st;
+    if (stat(LOG_FILE_PATH, &st) == 0 && (size_t)st.st_size >= LOG_MAX_BYTES) {
+        remove(LOG_BAK_PATH);
+        rename(LOG_FILE_PATH, LOG_BAK_PATH);
+        write_header_if_empty();
+        ESP_LOGI(TAG, "CSV rotated at %lu bytes -> meter_prev.csv", (unsigned long)LOG_MAX_BYTES);
+    }
+
+    FILE *f = fopen(LOG_FILE_PATH, "a");
+    if (f) {
+        fwrite(s_csv_buf, 1, s_csv_buf_len, f);
+        fclose(f);
+    }
+    s_csv_buf_len = 0;
 }
 
 static esp_err_t write_header_if_empty(void)
@@ -236,44 +263,46 @@ void meter_log_append(uint32_t uptime_s, const energy_meter_snapshot_t *jsy)
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
 
-    struct stat st;
-    if (stat(LOG_FILE_PATH, &st) == 0 && (size_t)st.st_size >= LOG_MAX_BYTES) {
-        remove(LOG_BAK_PATH);
-        rename(LOG_FILE_PATH, LOG_BAK_PATH);
-        write_header_if_empty();
-        ESP_LOGI(TAG, "CSV rotated at %lu bytes -> meter_prev.csv", (unsigned long)LOG_MAX_BYTES);
-    }
-
     time_t now = time(NULL);
     struct tm tm_info;
     localtime_r(&now, &tm_info);
     bool synced = (tm_info.tm_year + 1900 >= 2024);
 
-    FILE *f = fopen(LOG_FILE_PATH, "a");
-    if (f) {
-        char ts[24];
-        if (synced) {
-            strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
-        } else {
-            snprintf(ts, sizeof(ts), "up %lus", (unsigned long)uptime_s);
-        }
+    char ts[24];
+    if (synced) {
+        strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
+    } else {
+        snprintf(ts, sizeof(ts), "up %lus", (unsigned long)uptime_s);
+    }
 
-        fprintf(f,
-                "%s,%lu,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f,%lu,%.2f,%.2f,%.2f\n",
-                ts,
-                (unsigned long)uptime_s,
-                jsy->data.voltage_a,
-                jsy->data.voltage_b,
-                jsy->data.voltage_c,
-                jsy->data.current_a,
-                jsy->data.current_b,
-                jsy->data.current_c,
-                (unsigned long)jsy->data.total_active_power_w,
-                jsy->data.total_energy_kwh,
-                jsy->data.voltage_frequency,
-                jsy->data.power_factor_total);
-        fclose(f);
+    char row[140];
+    int n = snprintf(row, sizeof(row),
+                     "%s,%lu,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f,%lu,%.2f,%.2f,%.2f\n",
+                     ts,
+                     (unsigned long)uptime_s,
+                     jsy->data.voltage_a,
+                     jsy->data.voltage_b,
+                     jsy->data.voltage_c,
+                     jsy->data.current_a,
+                     jsy->data.current_b,
+                     jsy->data.current_c,
+                     (unsigned long)jsy->data.total_active_power_w,
+                     jsy->data.total_energy_kwh,
+                     jsy->data.voltage_frequency,
+                     jsy->data.power_factor_total);
+
+    if (n > 0 && (size_t)n < sizeof(row)) {
+        if (s_csv_buf_len + (size_t)n >= sizeof(s_csv_buf)) {
+            flush_csv_buf_locked();
+            s_csv_last_flush_s = uptime_s;
+        }
+        memcpy(s_csv_buf + s_csv_buf_len, row, (size_t)n);
+        s_csv_buf_len += (size_t)n;
         s_rows_written++;
+        if (uptime_s - s_csv_last_flush_s >= 60U) {
+            flush_csv_buf_locked();
+            s_csv_last_flush_s = uptime_s;
+        }
     }
 
     if (synced) {
@@ -282,6 +311,15 @@ void meter_log_append(uint32_t uptime_s, const energy_meter_snapshot_t *jsy)
         update_daily_energy_locked(uptime_s, today, jsy);
     }
 
+    xSemaphoreGive(s_lock);
+}
+
+void meter_log_flush(void)
+{
+    if (!s_mounted) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    flush_csv_buf_locked();
+    flush_daily_energy_locked();
     xSemaphoreGive(s_lock);
 }
 
@@ -307,6 +345,7 @@ esp_err_t meter_log_clear(void)
         return ESP_ERR_INVALID_STATE;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_csv_buf_len = 0;
     remove(LOG_FILE_PATH);
     remove(LOG_BAK_PATH);
     s_rows_written = 0;

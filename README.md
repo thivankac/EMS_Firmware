@@ -104,6 +104,11 @@ Open the device's Serial Monitor in Clavda and type any of these commands:
 | `rails` | Show `EM_3V3`, `CAN485_5V`, and `PCIE_3V3` states |
 | `rail <em\|can485\|pcie> <on\|off>` | Switch a power rail ON or OFF |
 | `rs485 <text>` | Transmit `<text>` over the RS-485 bus (`CN2`) |
+| `can` / `can send <id> [bytes...]` | Show CAN (TWAI) status or transmit a standard 11-bit CAN frame (hex) |
+| `can mon <on\|off>` / `can tx <on\|off>` | Toggle live CAN RX frame monitor or 2 s EMS telemetry broadcast |
+| `can speed <125\|250\|500\|1000>` | Change CAN bitrate in kbps (default `500` kbps) |
+| `ocpp` / `ocpp <start\|stop\|reconnect>` | Show OCPP 1.6J status or enable/disable/reconnect CSMS |
+| `ocpp mv` / `ocpp hb` / `ocpp tx start\|stop` | Trigger OCPP `MeterValues`, `Heartbeat`, or `StartTransaction`/`StopTransaction` |
 | `page <1\|2\|3>` | Remotely switch the OLED display page |
 | `wifi <ssid> <pass>` | Save new Wi-Fi credentials to NVS and reconnect immediately |
 | `wifi portal` | Start the `EMS-XXXX` Setup AP at `http://192.168.4.1` |
@@ -131,6 +136,23 @@ Run `config` to view current values, or `set <key> <value>` to save changes imme
 | `tariff` | `set tariff 30.00` | Energy cost per kWh (`0` to disable) |
 | `loc` | `set loc Main Panel` | Device location label (up to 31 chars) |
 | `tz` | `set tz IST-5:30` | POSIX timezone string for NTP clock |
+| `ocpp_en` | `set ocpp_en 1` | Enable (`1`) or disable (`0`) OCPP 1.6J client |
+| `ocpp_url` | `set ocpp_url ws://192.168.1.10:8080/steve/websocket/CentralSystemService` | CSMS `ws://` or `wss://` endpoint |
+| `ocpp_id` | `set ocpp_id EMS-ESP32-01` | Charge Point ID (default `EMS-ESP32-01`) |
+| `ocpp_key` | `set ocpp_key secret` | Optional Basic Auth password |
+| `ocpp_hb` / `ocpp_mv` | `set ocpp_mv 15` | OCPP Heartbeat / MeterValues interval in seconds |
+
+### CAN Bus Telemetry Frames (`500 kbps` default, Little-Endian)
+
+When `can tx on` is enabled (default), the ESP32 broadcasts EMS telemetry every 2 seconds on standard 11-bit IDs:
+
+| CAN ID | DLC | Payload (Little-Endian) |
+|---|---|---|
+| `0x300` | 8 | `Va` (0.1 V, u16), `Vb` (0.1 V, u16), `Vc` (0.1 V, u16), `Freq` (0.01 Hz, u16) |
+| `0x301` | 8 | `Ia` (0.01 A, u16), `Ib` (0.01 A, u16), `Ic` (0.01 A, u16), `PF` (0.01, u16) |
+| `0x302` | 8 | `Total Active Power` (W, u32), `Total Energy` (0.01 kWh, u32) |
+| `0x303` | 8 | `Bat mV` (u16), `SoC %` (u8), `BatState` (u8), `MainsOK` (u8), `RelayMask` (u8), `EcoMode` (u8), `Phases` (u8) |
+| `0x304` | 8 | OCPP Smart Charging: `Flags` (bit0=LimitActive, bit1=TxActive), `Phases` (u8), `Limit` (0.1 A, u16), `Limit` (W, u32) |
 
 ---
 

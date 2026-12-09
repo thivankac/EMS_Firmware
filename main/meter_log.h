@@ -37,6 +37,11 @@ void meter_log_get_stats(size_t *out_bytes, uint32_t *out_rows);
 esp_err_t meter_log_clear(void);
 
 /**
+ * @brief Flush any RAM-buffered CSV rows and daily energy totals to SPIFFS.
+ */
+void meter_log_flush(void);
+
+/**
  * @brief Path to the persistent daily energy rollup CSV (/spiffs/energy_daily.csv).
  */
 #define ENERGY_DAILY_CSV_PATH "/spiffs/energy_daily.csv"

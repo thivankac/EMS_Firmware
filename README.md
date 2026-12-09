@@ -10,7 +10,9 @@ Firmware for the **EV Charging Hub Energy Management System (EMS)** running on t
 3. **Drives the Local OLED Display:** Shows 3 pages on a portrait `64x128` SSD1306 OLED screen; pressing button **K1** cycles through pages with a short buzzer beep.
 4. **Connects to Wi-Fi & Clavda:** Loads Wi-Fi credentials from NVS (with automatic fallback to `WIFI_DEFAULT_SSID` and a built-in `http://192.168.4.1` SoftAP setup portal), provides live Clavda dashboard telemetry/controls, remote Serial Monitor CLI commands, and Over-The-Air (OTA) firmware updates.
 5. **Logs Readings to Flash (SPIFFS):** Saves 3-phase meter readings every 5 seconds to `/spiffs/meter.csv` for graphing/export (`log dump`).
-6. **RS-485 Driver Ready:** Initializes `UART_NUM_2` and the `5VDC_CAN/485` rail for RS-485 communication (`rs485 <text>` CLI or future EV charger Modbus RTU).
+6. **RS-485 & 4G LTE Modem Ready:** Shares `UART_NUM_2` between RS-485 (`rs485 <text>` CLI) and the Mini PCIe 4G LTE modem (`EMS_ENABLE_4G_MODEM` in `modem_4g.h`).
+7. **CAN Bus Telemetry & Smart Charging (`can_bus.c`):** Runs ESP-IDF v6.1 TWAI at `500 kbps` (`GPIO 11`/`10`), broadcasting EMS & battery telemetry (`0x300`–`0x303`) and OCPP Smart Charging limits (`0x304`) every 2 s with live RX monitoring (`can mon on`).
+8. **OCPP 1.6J CSMS Client (`ocpp_client.cpp`):** Connects to a Central System over `ws://` / `wss://` (`ocpp1.6`), sending `BootNotification`, `Heartbeat`, `StatusNotification` (with automatic fault mapping), and `MeterValues`, while handling `SetChargingProfile`, `RemoteStartTransaction`/`RemoteStopTransaction`, `GetConfiguration`/`ChangeConfiguration`, `TriggerMessage`, and `Reset`.
 
 ---
 
@@ -19,6 +21,7 @@ Firmware for the **EV Charging Hub Energy Management System (EMS)** running on t
 ```text
 EMS_t1/
 ├── CMakeLists.txt              # Top-level ESP-IDF project file
+├── EMS_t1_architecture.drawio  # Draw.io system architecture & OCPP 1.6J flow diagrams
 ├── partitions.csv              # 16 MB flash layout (NVS, OTA slots, coredump, SPIFFS)
 ├── sdkconfig                   # ESP-IDF configuration (16 MB flash, custom partition table)
 ├── components/
@@ -29,13 +32,18 @@ EMS_t1/
     ├── CMakeLists.txt          # Lists source files and ESP-IDF component dependencies
     ├── main.c                  # Entry point (app_main), FreeRTOS tasks, OLED UI, Clavda CLI
     ├── board.h / board.c       # GPIO pin definitions, relays, buzzer, LED, switched power rails
+    ├── app_config.h / .c       # Persistent NVS settings (EMS thresholds & OCPP 1.6J config)
     ├── energy_meter.h / .c     # Background task polling the JSY-MK-333G meter safely
     ├── em_port.h / .c          # UART1 low-level send/receive used by energy_meter
     ├── battery.h / .c          # ADC1 voltage divider reading, SoC table, TP5400 charger pins
     ├── ssd1306.h / .c          # I2C OLED driver with 90-degree portrait rotation & drawing API
     ├── wifi_app.h / .c         # NVS Wi-Fi storage, default fallback, and http://192.168.4.1 Setup AP portal
     ├── rs485_port.h / .c       # UART2 RS-485 driver (auto hardware direction via SN65HVD11HD)
-    ├── meter_log.h / .c        # SPIFFS CSV logger (/spiffs/meter.csv) and dump/clear helpers
+    ├── modem_4g.h / .c         # Mini PCIe 4G LTE modem AT driver (shares UART_NUM_2 when enabled)
+    ├── can_bus.h / .c          # TWAI CAN 2.0B driver (500 kbps), RX monitor, 0x300-0x304 broadcaster
+    ├── ocpp_client.h / .cpp    # OCPP 1.6J WebSocket (ws/wss) client & Smart Charging profiles
+    ├── meter_log.h / .c        # SPIFFS CSV logger (/spiffs/meter.csv) and 400-day daily energy totals
+    ├── log_manager.h / .c      # 30-day event logger, IDF error log, and HTTP Web UI on port 8080
     ├── ems_dash.h / .c         # Clavda Dashboard widgets & relay/buzzer control callbacks
     └── clavda_EMS-ESP32-01.h   # Device credentials & CA certificates for Clavda (keep secret)
 ```
@@ -51,8 +59,9 @@ EMS_t1/
 | Relays | `PIN_RELAY1`, `PIN_RELAY2` | GPIO 38, GPIO 39 | 5 V relays (`RLY1`, `RLY2`) |
 | Power Rails | `PIN_EN_EM_3V3`, `PIN_EN_CAN485_5V`, `PIN_EN_PCIE_3V3` | GPIO 17, GPIO 13, GPIO 12 | Load switches for Meter, CAN/RS485, Mini PCIe |
 | Energy Meter UART | `PIN_EM_TX`, `PIN_EM_RX` | GPIO 15, GPIO 7 | `UART_NUM_1`, 9600 baud |
-| RS-485 UART | `PIN_RS485_TX`, `PIN_RS485_RX` | GPIO 8, GPIO 9 | `UART_NUM_2`, hardware auto-DE/RE |
-| CAN Bus | `PIN_CAN_TX`, `PIN_CAN_RX` | GPIO 11, GPIO 10 | `TCAN1044` transceiver (not yet enabled in firmware) |
+| RS-485 UART | `PIN_RS485_TX`, `PIN_RS485_RX` | GPIO 8, GPIO 9 | `UART_NUM_2`, hardware auto-DE/RE (when `EMS_ENABLE_4G_MODEM` = 0) |
+| 4G LTE Modem | `PIN_PCI_TX`, `PIN_PCI_RX`, `PIN_MODEM_RESET`, `PIN_MODEM_WDISABLE` | GPIO 21, 14, 47, 48 | Mini PCIe socket (`UART_NUM_2`, rail `PCIE_3V3`) |
+| CAN Bus | `PIN_CAN_TX`, `PIN_CAN_RX` | GPIO 11, GPIO 10 | `TCAN1044` transceiver (`TWAI @ 500 kbps`, rail `CAN485_5V`) |
 | OLED I2C | `PIN_I2C_SDA`, `PIN_I2C_SCL` | GPIO 42, GPIO 2 | SSD1306 display (`0x3C` or `0x3D`) |
 | Battery & Charger | `PIN_BAT_ADC`, `PIN_CHRG_N`, `PIN_STDBY_N` | GPIO 4, GPIO 5, GPIO 6 | ADC1_CH3 + TP5400 active-low status |
 | Buttons | `PIN_K1`, `PIN_K4`, `PIN_BOOT_BUTTON` | GPIO 40, GPIO 41, GPIO 0 | `K1` cycles OLED pages; `K4` triggers TPS3422 >7.5 s hardware reset |
@@ -65,9 +74,9 @@ EMS_t1/
 ESP-IDF runs **FreeRTOS**, which lets multiple loops ("tasks") run concurrently:
 
 1. **`app_main()` (`main.c`):**
-   * Initializes board GPIOs (`board_init`), NVS settings (`app_config_init`), battery ADC (`battery_init`), RS-485 (`rs485_port_init(9600)`), SPIFFS CSV logger (`meter_log_init`), and 30-day event log manager (`log_manager_init`).
-   * Registers Clavda dashboard widgets (`ems_dash_init`), starts Wi-Fi (`wifi_app_init`), launches the local Web UI on port `8080` (`log_manager_start_web`), and connects to Clavda (`clavda_begin`).
-   * Spawns the background tasks below, then loops every **20 ms** calling `clavda_loop()`, updating the yellow Clavda Serial Monitor header every **5 seconds** when a monitor is open, pushing Clavda dashboard updates every **2 seconds** (`ems_dash_update`), appending a CSV row at the configured interval (`5 s` default), and checking fault thresholds & 2-stage outage low-power mode every **5 seconds** (Eco Mode after `eco_delay_s`, Deep Sleep below `sleep_soc` with automatic wake on `CHRG_N`/`STDBY_N` or timer).
+   * Initializes board GPIOs (`board_init`), NVS settings (`app_config_init`), battery ADC (`battery_init`), RS-485 (`rs485_port_init(9600)` when 4G is disabled), CAN (`can_bus_init(500)`), SPIFFS CSV logger (`meter_log_init`), and 30-day event log manager (`log_manager_init`).
+   * Registers Clavda dashboard widgets (`ems_dash_init`), starts Wi-Fi (`wifi_app_init`), OCPP 1.6J (`ocpp_client_init`), 4G modem (`modem_4g_init`), launches the local Web UI on port `8080` (`log_manager_start_web`), and connects to Clavda (`clavda_begin`).
+   * Spawns the background tasks below, then loops every **20 ms** calling `clavda_loop()`, updating the yellow Clavda Serial Monitor header every **5 seconds** when a monitor is open, pushing Clavda dashboard + CAN (`0x300`–`0x304`) updates every **2 seconds**, appending a CSV row at the configured interval (`5 s` default), and checking fault thresholds & 2-stage outage low-power mode every **5 seconds**.
 2. **`energy_meter_task` (`energy_meter.c`):**
    * Powers on `BOARD_RAIL_EM_3V3`, waits for the `JSY-MK-333G` meter ID (`0x0333`), then continuously reads registers `0x0100`–`0x0121`.
    * Stores the latest reading behind a mutex (`s_lock`) so other tasks can safely read it anytime via `energy_meter_get(&s)`.
@@ -78,6 +87,8 @@ ESP-IDF runs **FreeRTOS**, which lets multiple loops ("tasks") run concurrently:
      * **Page 3 (`SYS NETWORK`):** Shows `Setup AP: EMS-XXXX` + `192.168.4.1` when the portal is active, or Wi-Fi status, RSSI, IP address, uptime, and meter poll counters.
 4. **`heartbeat_task` (`main.c`):** Blinks the status LED (100 ms ON, 900 ms OFF).
 5. **`portal_watchdog_task` (`wifi_app.c`):** Automatically starts the `EMS-XXXX` Setup AP if disconnected for 20 seconds, and stops it 120 seconds after STA connects. If a saved NVS Wi-Fi drops, `wifi_app` retries 5 times then alternates with `WIFI_DEFAULT_SSID`.
+6. **`can_rx_task` (`can_bus.c`):** Handles TWAI RX queue printing (`can mon on`) and automatic bus-off recovery when `CAN485_5V` is ON.
+7. **`ocpp_task` (`ocpp_client.cpp`):** Maintains the `ws://` / `wss://` OCPP 1.6J WebSocket connection, sends `BootNotification`/`Heartbeat`/`MeterValues`/`StatusNotification`, and processes CSMS Smart Charging & remote commands.
 
 ---
 
@@ -153,6 +164,17 @@ When `can tx on` is enabled (default), the ESP32 broadcasts EMS telemetry every 
 | `0x302` | 8 | `Total Active Power` (W, u32), `Total Energy` (0.01 kWh, u32) |
 | `0x303` | 8 | `Bat mV` (u16), `SoC %` (u8), `BatState` (u8), `MainsOK` (u8), `RelayMask` (u8), `EcoMode` (u8), `Phases` (u8) |
 | `0x304` | 8 | OCPP Smart Charging: `Flags` (bit0=LimitActive, bit1=TxActive), `Phases` (u8), `Limit` (0.1 A, u16), `Limit` (W, u32) |
+
+### OCPP 1.6J Quick Start
+
+Configure and enable the OCPP 1.6J CSMS connection from the CLI (saved in NVS under `ocpp_v1`):
+
+```text
+set ocpp_url ws://192.168.1.10:8080/steve/websocket/CentralSystemService
+set ocpp_id EMS-ESP32-01
+set ocpp_en 1
+ocpp
+```
 
 ---
 

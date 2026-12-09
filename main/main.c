@@ -34,7 +34,7 @@
 
 // 1. Your firmware version. Change it for every build you upload: the
 //    console counts an update done once the board reports it.
-#define CLAVDA_FIRMWARE_VERSION "1.0.4"
+#define CLAVDA_FIRMWARE_VERSION "1.0.5"
 
 // 2. The library, then this board's credentials from the console.
 #include <ClavdaOTA.h>

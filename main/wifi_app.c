@@ -10,80 +10,98 @@
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define NVS_NAMESPACE        "ems_cfg"
-#define NVS_KEY_SSID         "wifi_ssid"
-#define NVS_KEY_PASS         "wifi_pass"
-#define PORTAL_FALLBACK_MS   120000 /* Wait 2 min for router to boot after outage */
-#define STA_RETRY_PERIOD_MS  15000  /* Retry STA every 15s even while AP is active */
-#define WIFI_FALLBACK_RETRIES 5
+#define NVS_NAMESPACE         "ems_cfg"
+#define NVS_KEY_SSID          "wifi_ssid"
+#define NVS_KEY_PASS          "wifi_pass"
+#define NVS_KEY_LIST          "wifi_list"
+#define PORTAL_FALLBACK_MS    120000 /* Wait 2 min for router to boot after outage */
+#define STA_RETRY_PERIOD_MS   15000  /* Re-scan/retry STA every 15s while disconnected */
+#define WIFI_FALLBACK_RETRIES 3
 
 static const char *TAG = "wifi_app";
 
-static bool           s_initialized = false;
-static bool           s_connecting = false;
-static bool           s_portal_active = false;
-static bool           s_using_default = false;
-static char           s_nvs_ssid[33] = {0};
-static char           s_nvs_pass[65] = {0};
-static char           s_ssid[33] = {0};
-static char           s_pass[65] = {0};
-static char           s_ap_ssid[24] = "EMS-Setup";
-static char           s_ip_str[16] = "0.0.0.0";
-static int8_t         s_rssi = 0;
-static uint32_t       s_retry_count = 0;
-static httpd_handle_t s_httpd = NULL;
-static TaskHandle_t   s_watchdog_task = NULL;
+static SemaphoreHandle_t s_lock         = NULL;
+static bool           s_initialized     = false;
+static bool           s_connecting      = false;
+static volatile bool  s_scanning        = false;
+static volatile bool  s_scan_req        = false;
+static bool           s_portal_active   = false;
+static wifi_cred_t    s_saved[WIFI_MAX_SAVED];
+static size_t         s_saved_cnt       = 0;
+static char           s_ssid[33]        = {0};
+static char           s_pass[65]        = {0};
+static char           s_ap_ssid[24]     = "EMS-Setup";
+static char           s_ip_str[16]      = "0.0.0.0";
+static int8_t         s_rssi            = 0;
+static uint32_t       s_retry_count     = 0;
+static httpd_handle_t s_httpd           = NULL;
+static TaskHandle_t   s_watchdog_task   = NULL;
 
 /* ---- NVS helpers ------------------------------------------------------- */
 
-static void load_credentials_from_nvs(void)
-{
-    nvs_handle_t h;
-    s_nvs_ssid[0] = '\0';
-    s_nvs_pass[0] = '\0';
-    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
-        size_t slen = sizeof(s_nvs_ssid);
-        size_t plen = sizeof(s_nvs_pass);
-        if (nvs_get_str(h, NVS_KEY_SSID, s_nvs_ssid, &slen) != ESP_OK) {
-            s_nvs_ssid[0] = '\0';
-        }
-        if (nvs_get_str(h, NVS_KEY_PASS, s_nvs_pass, &plen) != ESP_OK) {
-            s_nvs_pass[0] = '\0';
-        }
-        nvs_close(h);
-    }
-
-    if (s_nvs_ssid[0] != '\0') {
-        strncpy(s_ssid, s_nvs_ssid, sizeof(s_ssid) - 1);
-        strncpy(s_pass, s_nvs_pass, sizeof(s_pass) - 1);
-        s_using_default = false;
-    } else if (WIFI_DEFAULT_SSID[0] != '\0') {
-        strncpy(s_ssid, WIFI_DEFAULT_SSID, sizeof(s_ssid) - 1);
-        strncpy(s_pass, WIFI_DEFAULT_PASSWORD, sizeof(s_pass) - 1);
-        s_using_default = true;
-    }
-}
-
-static esp_err_t save_credentials_to_nvs(const char *ssid, const char *pass)
+static esp_err_t save_list_to_nvs_locked(void)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
 
-    err = nvs_set_str(h, NVS_KEY_SSID, ssid ? ssid : "");
-    if (err == ESP_OK) {
-        err = nvs_set_str(h, NVS_KEY_PASS, pass ? pass : "");
+    err = nvs_set_blob(h, NVS_KEY_LIST, s_saved, sizeof(wifi_cred_t) * s_saved_cnt);
+    if (err == ESP_OK && s_saved_cnt > 0) {
+        nvs_set_str(h, NVS_KEY_SSID, s_saved[0].ssid);
+        nvs_set_str(h, NVS_KEY_PASS, s_saved[0].pass);
+    } else if (err == ESP_OK) {
+        nvs_erase_key(h, NVS_KEY_SSID);
+        nvs_erase_key(h, NVS_KEY_PASS);
     }
-    if (err == ESP_OK) {
-        err = nvs_commit(h);
-    }
+    if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
     return err;
+}
+
+static void load_credentials_from_nvs(void)
+{
+    memset(s_saved, 0, sizeof(s_saved));
+    s_saved_cnt = 0;
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        size_t lsz = sizeof(s_saved);
+        if (nvs_get_blob(h, NVS_KEY_LIST, s_saved, &lsz) == ESP_OK &&
+            lsz > 0 && (lsz % sizeof(wifi_cred_t)) == 0) {
+            s_saved_cnt = lsz / sizeof(wifi_cred_t);
+            if (s_saved_cnt > WIFI_MAX_SAVED) s_saved_cnt = WIFI_MAX_SAVED;
+        } else {
+            /* Migrate legacy single wifi_ssid / wifi_pass */
+            char leg_ssid[33] = {0}, leg_pass[65] = {0};
+            size_t slen = sizeof(leg_ssid), plen = sizeof(leg_pass);
+            if (nvs_get_str(h, NVS_KEY_SSID, leg_ssid, &slen) == ESP_OK && leg_ssid[0] != '\0') {
+                if (nvs_get_str(h, NVS_KEY_PASS, leg_pass, &plen) != ESP_OK) leg_pass[0] = '\0';
+                strncpy(s_saved[0].ssid, leg_ssid, sizeof(s_saved[0].ssid) - 1);
+                strncpy(s_saved[0].pass, leg_pass, sizeof(s_saved[0].pass) - 1);
+                s_saved_cnt = 1;
+            }
+        }
+        nvs_close(h);
+    }
+
+    for (size_t i = 0; i < s_saved_cnt; i++) {
+        s_saved[i].ssid[sizeof(s_saved[i].ssid) - 1] = '\0';
+        s_saved[i].pass[sizeof(s_saved[i].pass) - 1] = '\0';
+    }
+
+    if (s_saved_cnt > 0) {
+        strncpy(s_ssid, s_saved[0].ssid, sizeof(s_ssid) - 1);
+        strncpy(s_pass, s_saved[0].pass, sizeof(s_pass) - 1);
+    } else if (WIFI_DEFAULT_SSID[0] != '\0') {
+        strncpy(s_ssid, WIFI_DEFAULT_SSID, sizeof(s_ssid) - 1);
+        strncpy(s_pass, WIFI_DEFAULT_PASSWORD, sizeof(s_pass) - 1);
+    }
 }
 
 /* ---- Minimal URL-form decoder ----------------------------------------- */
@@ -260,10 +278,113 @@ static void apply_sta_config_and_connect(void)
         sta_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     }
     sta_cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    sta_cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    sta_cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
 
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
     s_connecting = true;
     esp_wifi_connect();
+}
+
+static bool match_known_network(const char *ssid, wifi_cred_t *out)
+{
+    if (!ssid || ssid[0] == '\0') return false;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (size_t i = 0; i < s_saved_cnt; i++) {
+        if (strcmp(ssid, s_saved[i].ssid) == 0) {
+            if (out) *out = s_saved[i];
+            if (s_lock) xSemaphoreGive(s_lock);
+            return true;
+        }
+    }
+    if (s_lock) xSemaphoreGive(s_lock);
+
+    if (WIFI_DEFAULT_SSID[0] != '\0' && strcmp(ssid, WIFI_DEFAULT_SSID) == 0) {
+        if (out) {
+            memset(out, 0, sizeof(*out));
+            strncpy(out->ssid, WIFI_DEFAULT_SSID, sizeof(out->ssid) - 1);
+            strncpy(out->pass, WIFI_DEFAULT_PASSWORD, sizeof(out->pass) - 1);
+        }
+        return true;
+    }
+    return false;
+}
+
+static void scan_and_select_strongest(void)
+{
+    if (!s_initialized) return;
+
+    bool was_connected = wifi_app_is_connected();
+    s_scanning = true;
+    if (!was_connected && s_connecting) {
+        esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    wifi_scan_config_t scan_cfg = {
+        .show_hidden = false,
+        .scan_type   = WIFI_SCAN_TYPE_ACTIVE,
+    };
+
+    wifi_cred_t best_cred = {0};
+    int8_t best_rssi = -128;
+    bool found = false;
+
+    esp_err_t scan_err = esp_wifi_scan_start(&scan_cfg, true);
+    if (scan_err != ESP_OK && was_connected) {
+        /* Retry once after disconnecting if AP+STA or current connection blocked scan */
+        esp_wifi_disconnect();
+        was_connected = false;
+        vTaskDelay(pdMS_TO_TICKS(200));
+        scan_err = esp_wifi_scan_start(&scan_cfg, true);
+    }
+
+    if (scan_err == ESP_OK) {
+        uint16_t ap_num = 20;
+        wifi_ap_record_t *ap_list = (wifi_ap_record_t *)calloc(ap_num, sizeof(wifi_ap_record_t));
+        if (ap_list) {
+            if (esp_wifi_scan_get_ap_records(&ap_num, ap_list) == ESP_OK) {
+                for (uint16_t i = 0; i < ap_num; i++) {
+                    const char *ap_ssid = (const char *)ap_list[i].ssid;
+                    wifi_cred_t cand;
+                    if (match_known_network(ap_ssid, &cand)) {
+                        if (!found || ap_list[i].rssi > best_rssi) {
+                            best_rssi = ap_list[i].rssi;
+                            best_cred = cand;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            free(ap_list);
+        }
+    } else {
+        ESP_LOGW(TAG, "Wi-Fi scan failed: %s", esp_err_to_name(scan_err));
+    }
+
+    s_scanning = false;
+    s_retry_count = 0;
+
+    if (found) {
+        if (was_connected && strcmp(best_cred.ssid, s_ssid) == 0) {
+            ESP_LOGI(TAG, "Already on strongest known Wi-Fi \"%s\" (%d dBm)", s_ssid, (int)best_rssi);
+            return;
+        }
+        if (was_connected) {
+            esp_wifi_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        strncpy(s_ssid, best_cred.ssid, sizeof(s_ssid) - 1);
+        s_ssid[sizeof(s_ssid) - 1] = '\0';
+        strncpy(s_pass, best_cred.pass, sizeof(s_pass) - 1);
+        s_pass[sizeof(s_pass) - 1] = '\0';
+        ESP_LOGI(TAG, "Strongest known Wi-Fi: \"%s\" (%d dBm)", s_ssid, (int)best_rssi);
+        log_mgr_event(LOG_LVL_INFO, "WIFI", "Selected strongest \"%s\" (%d dBm)", s_ssid, (int)best_rssi);
+        apply_sta_config_and_connect();
+    } else if (!was_connected && s_ssid[0] != '\0') {
+        ESP_LOGW(TAG, "No known Wi-Fi seen in scan; retrying \"%s\"", s_ssid);
+        apply_sta_config_and_connect();
+    }
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
@@ -271,13 +392,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 {
     (void)arg;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        if (s_ssid[0] != '\0') {
-            s_connecting = true;
-            ESP_LOGI(TAG, "Wi-Fi STA started, connecting to \"%s\"...", s_ssid);
-            esp_wifi_connect();
-        }
+        s_scan_req = true;
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         strncpy(s_ip_str, "0.0.0.0", sizeof(s_ip_str));
+        if (s_scanning) {
+            return;
+        }
         if (s_ssid[0] != '\0') {
             s_connecting = true;
             s_retry_count++;
@@ -285,31 +405,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                      s_ssid, (unsigned long)s_retry_count, WIFI_FALLBACK_RETRIES);
 
             if (s_retry_count >= WIFI_FALLBACK_RETRIES) {
-                if (!s_using_default && WIFI_DEFAULT_SSID[0] != '\0' &&
-                    strcmp(s_ssid, WIFI_DEFAULT_SSID) != 0) {
-                    ESP_LOGW(TAG, "Falling back to default Wi-Fi \"%s\"", WIFI_DEFAULT_SSID);
-                    log_mgr_event(LOG_LVL_WARN, "WIFI", "Saved Wi-Fi lost, falling back to \"%s\"",
-                                  WIFI_DEFAULT_SSID);
-                    strncpy(s_ssid, WIFI_DEFAULT_SSID, sizeof(s_ssid) - 1);
-                    s_ssid[sizeof(s_ssid) - 1] = '\0';
-                    strncpy(s_pass, WIFI_DEFAULT_PASSWORD, sizeof(s_pass) - 1);
-                    s_pass[sizeof(s_pass) - 1] = '\0';
-                    s_using_default = true;
-                    s_retry_count = 0;
-                    apply_sta_config_and_connect();
-                    return;
-                } else if (s_using_default && s_nvs_ssid[0] != '\0' &&
-                           strcmp(s_nvs_ssid, WIFI_DEFAULT_SSID) != 0) {
-                    ESP_LOGW(TAG, "Retrying saved Wi-Fi \"%s\"", s_nvs_ssid);
-                    strncpy(s_ssid, s_nvs_ssid, sizeof(s_ssid) - 1);
-                    s_ssid[sizeof(s_ssid) - 1] = '\0';
-                    strncpy(s_pass, s_nvs_pass, sizeof(s_pass) - 1);
-                    s_pass[sizeof(s_pass) - 1] = '\0';
-                    s_using_default = false;
-                    s_retry_count = 0;
-                    apply_sta_config_and_connect();
-                    return;
-                }
+                s_retry_count = 0;
+                s_scan_req = true;
+                return;
             }
             esp_wifi_connect();
         } else {
@@ -332,6 +430,10 @@ static void portal_watchdog_task(void *arg)
     uint32_t connected_grace_ms = 0;
 
     while (1) {
+        if (s_scan_req) {
+            s_scan_req = false;
+            scan_and_select_strongest();
+        }
         vTaskDelay(pdMS_TO_TICKS(1000));
         if (wifi_app_is_connected()) {
             disconnected_ms = 0;
@@ -347,14 +449,14 @@ static void portal_watchdog_task(void *arg)
             connected_grace_ms = 0;
             disconnected_ms += 1000;
             if (!s_portal_active) {
-                if (s_ssid[0] == '\0' || disconnected_ms >= PORTAL_FALLBACK_MS) {
+                if ((s_ssid[0] == '\0' && s_saved_cnt == 0) || disconnected_ms >= PORTAL_FALLBACK_MS) {
                     ESP_LOGW(TAG, "Starting Setup AP fallback (%s)", s_ap_ssid);
                     wifi_app_start_portal();
                 }
             }
-            /* Keep retrying STA every 15s (even in AP+STA mode) so slow-booting routers auto-reconnect */
-            if (s_ssid[0] != '\0' && (disconnected_ms % STA_RETRY_PERIOD_MS) == 0) {
-                esp_wifi_connect();
+            /* Periodically re-scan known networks by RSSI while disconnected */
+            if ((disconnected_ms % STA_RETRY_PERIOD_MS) == 0) {
+                s_scan_req = true;
             }
         }
     }
@@ -366,6 +468,10 @@ esp_err_t wifi_app_init(void)
 {
     if (s_initialized) {
         return ESP_OK;
+    }
+    if (!s_lock) {
+        s_lock = xSemaphoreCreateMutex();
+        if (!s_lock) return ESP_ERR_NO_MEM;
     }
 
     esp_err_t ret = nvs_flash_init();
@@ -417,9 +523,11 @@ esp_err_t wifi_app_init(void)
     ESP_ERROR_CHECK(esp_wifi_start());
 
     s_initialized = true;
-    xTaskCreate(portal_watchdog_task, "wifi_portal", 3072, NULL, 2, &s_watchdog_task);
-    ESP_LOGI(TAG, "Wi-Fi initialized (SSID: %s, Setup AP: %s)",
-             s_ssid[0] ? s_ssid : "<unconfigured>", s_ap_ssid);
+    xTaskCreate(portal_watchdog_task, "wifi_portal", 6144, NULL, 2, &s_watchdog_task);
+    ESP_LOGI(TAG, "Wi-Fi initialized (%u saved, default: %s, Setup AP: %s)",
+             (unsigned)s_saved_cnt,
+             WIFI_DEFAULT_SSID[0] ? WIFI_DEFAULT_SSID : "<none>",
+             s_ap_ssid);
     return ESP_OK;
 }
 
@@ -429,27 +537,86 @@ esp_err_t wifi_app_set_credentials(const char *ssid, const char *password)
         return ESP_ERR_INVALID_ARG;
     }
 
-    strncpy(s_nvs_ssid, ssid, sizeof(s_nvs_ssid) - 1);
-    s_nvs_ssid[sizeof(s_nvs_ssid) - 1] = '\0';
-    strncpy(s_nvs_pass, password ? password : "", sizeof(s_nvs_pass) - 1);
-    s_nvs_pass[sizeof(s_nvs_pass) - 1] = '\0';
+    wifi_cred_t entry = {0};
+    strncpy(entry.ssid, ssid, sizeof(entry.ssid) - 1);
+    strncpy(entry.pass, password ? password : "", sizeof(entry.pass) - 1);
 
-    strncpy(s_ssid, s_nvs_ssid, sizeof(s_ssid) - 1);
-    s_ssid[sizeof(s_ssid) - 1] = '\0';
-    strncpy(s_pass, s_nvs_pass, sizeof(s_pass) - 1);
-    s_pass[sizeof(s_pass) - 1] = '\0';
-    s_using_default = false;
-    s_retry_count = 0;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    int idx = -1;
+    for (size_t i = 0; i < s_saved_cnt; i++) {
+        if (strcmp(s_saved[i].ssid, entry.ssid) == 0) {
+            idx = (int)i;
+            break;
+        }
+    }
+    if (idx >= 0) {
+        for (int i = idx; i > 0; i--) s_saved[i] = s_saved[i - 1];
+        s_saved[0] = entry;
+    } else {
+        size_t move_cnt = (s_saved_cnt < WIFI_MAX_SAVED) ? s_saved_cnt : (WIFI_MAX_SAVED - 1);
+        for (size_t i = move_cnt; i > 0; i--) s_saved[i] = s_saved[i - 1];
+        s_saved[0] = entry;
+        if (s_saved_cnt < WIFI_MAX_SAVED) s_saved_cnt++;
+    }
+    esp_err_t err = save_list_to_nvs_locked();
+    if (s_lock) xSemaphoreGive(s_lock);
 
-    esp_err_t err = save_credentials_to_nvs(s_ssid, s_pass);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to save Wi-Fi credentials to NVS: %s", esp_err_to_name(err));
         return err;
     }
 
-    ESP_LOGI(TAG, "Saved new Wi-Fi SSID \"%s\" to NVS, reconnecting...", s_ssid);
+    strncpy(s_ssid, entry.ssid, sizeof(s_ssid) - 1);
+    s_ssid[sizeof(s_ssid) - 1] = '\0';
+    strncpy(s_pass, entry.pass, sizeof(s_pass) - 1);
+    s_pass[sizeof(s_pass) - 1] = '\0';
+    s_retry_count = 0;
+
+    ESP_LOGI(TAG, "Saved Wi-Fi SSID \"%s\" to NVS, connecting...", s_ssid);
     esp_wifi_disconnect();
     apply_sta_config_and_connect();
+    return ESP_OK;
+}
+
+esp_err_t wifi_app_remove_credentials(const char *ssid)
+{
+    if (!ssid || ssid[0] == '\0') return ESP_ERR_INVALID_ARG;
+    bool removed = false;
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (size_t i = 0; i < s_saved_cnt; i++) {
+        if (strcmp(s_saved[i].ssid, ssid) == 0) {
+            for (size_t j = i; j + 1 < s_saved_cnt; j++) {
+                s_saved[j] = s_saved[j + 1];
+            }
+            s_saved_cnt--;
+            memset(&s_saved[s_saved_cnt], 0, sizeof(wifi_cred_t));
+            removed = true;
+            break;
+        }
+    }
+    if (removed) {
+        err = save_list_to_nvs_locked();
+    }
+    if (s_lock) xSemaphoreGive(s_lock);
+    return err;
+}
+
+size_t wifi_app_get_saved_list(wifi_cred_t *out, size_t max_items)
+{
+    if (!out || max_items == 0) return 0;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t n = (s_saved_cnt < max_items) ? s_saved_cnt : max_items;
+    memcpy(out, s_saved, n * sizeof(wifi_cred_t));
+    if (s_lock) xSemaphoreGive(s_lock);
+    return n;
+}
+
+esp_err_t wifi_app_connect_strongest(void)
+{
+    if (!s_initialized) return ESP_ERR_INVALID_STATE;
+    s_scan_req = true;
     return ESP_OK;
 }
 

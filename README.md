@@ -86,7 +86,7 @@ ESP-IDF runs **FreeRTOS**, which lets multiple loops ("tasks") run concurrently:
      * **Page 2 (`BATTERY 18650`):** SoC %, bar gauge, voltage, state, and `CHRG`/`STDBY` pins.
      * **Page 3 (`SYS NETWORK`):** Shows `Setup AP: EMS-XXXX` + `192.168.4.1` when the portal is active, or Wi-Fi status, RSSI, IP address, uptime, and meter poll counters.
 4. **`heartbeat_task` (`main.c`):** Blinks the status LED (100 ms ON, 900 ms OFF).
-5. **`portal_watchdog_task` (`wifi_app.c`):** Automatically starts the `EMS-XXXX` Setup AP if disconnected for 20 seconds, and stops it 120 seconds after STA connects. If a saved NVS Wi-Fi drops, `wifi_app` retries 5 times then alternates with `WIFI_DEFAULT_SSID`.
+5. **`portal_watchdog_task` (`wifi_app.c`):** Scans available 2.4 GHz networks on boot and when disconnected, automatically connecting to whichever known network (up to 5 saved in NVS + `WIFI_DEFAULT_SSID`) has the strongest RSSI (`dBm`). Starts the `EMS-XXXX` Setup AP after 120 s disconnected and stops it 180 s after STA connects.
 6. **`can_rx_task` (`can_bus.c`):** Handles TWAI RX queue printing (`can mon on`) and automatic bus-off recovery when `CAN485_5V` is ON.
 7. **`ocpp_task` (`ocpp_client.cpp`):** Maintains the `ws://` / `wss://` OCPP 1.6J WebSocket connection, sends `BootNotification`/`Heartbeat`/`MeterValues`/`StatusNotification`, and processes CSMS Smart Charging & remote commands.
 
@@ -121,7 +121,8 @@ Open the device's Serial Monitor in Clavda and type any of these commands:
 | `ocpp` / `ocpp <start\|stop\|reconnect>` | Show OCPP 1.6J status or enable/disable/reconnect CSMS |
 | `ocpp mv` / `ocpp hb` / `ocpp tx start\|stop` | Trigger OCPP `MeterValues`, `Heartbeat`, or `StartTransaction`/`StopTransaction` |
 | `page <1\|2\|3>` | Remotely switch the OLED display page |
-| `wifi <ssid> <pass>` | Save new Wi-Fi credentials to NVS and reconnect immediately |
+| `wifi <ssid> <pass>` | Save Wi-Fi credentials to the NVS known-network list (up to 5) and connect |
+| `wifi scan` / `wifi list` / `wifi del <ssid>` | Scan & connect to strongest known RSSI, list saved networks, or remove one |
 | `wifi portal` | Start the `EMS-XXXX` Setup AP at `http://192.168.4.1` |
 | `clear` / `cls` | Clear the serial monitor and redraw the yellow status header |
 | `beep` | Sound the buzzer for 100 ms |

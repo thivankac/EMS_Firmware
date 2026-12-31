@@ -8,20 +8,41 @@
 extern "C" {
 #endif
 
-// Fallback defaults used only when NVS has no saved Wi-Fi credentials yet.
+// Fallback defaults used alongside saved NVS networks when scanning for strongest RSSI.
 // Set to "" if you want a fresh commercial unit to boot straight into Setup AP mode.
 #define WIFI_DEFAULT_SSID       "chargeNET"
 #define WIFI_DEFAULT_PASSWORD   "JB390BEAM2D"
+#define WIFI_MAX_SAVED          5
+
+typedef struct {
+    char ssid[33];
+    char pass[65];
+} wifi_cred_t;
 
 /**
- * @brief Initialize NVS, Netif, Wi-Fi STA (from NVS or defaults), and auto-fallback Setup AP.
+ * @brief Initialize NVS, Netif, Wi-Fi STA (scans known networks for strongest RSSI), and Setup AP.
  */
 esp_err_t wifi_app_init(void);
 
 /**
- * @brief Save new Wi-Fi credentials to NVS and reconnect STA immediately.
+ * @brief Save/update Wi-Fi credentials in the NVS known-network list and connect immediately.
  */
 esp_err_t wifi_app_set_credentials(const char *ssid, const char *password);
+
+/**
+ * @brief Remove a saved Wi-Fi SSID from the NVS known-network list.
+ */
+esp_err_t wifi_app_remove_credentials(const char *ssid);
+
+/**
+ * @brief Copy saved NVS Wi-Fi credentials into @p out. Returns number of entries.
+ */
+size_t wifi_app_get_saved_list(wifi_cred_t *out, size_t max_items);
+
+/**
+ * @brief Request an immediate Wi-Fi scan and connect to the strongest known network (by RSSI).
+ */
+esp_err_t wifi_app_connect_strongest(void);
 
 /**
  * @brief Start the SoftAP + HTTP configuration portal at http://192.168.4.1.

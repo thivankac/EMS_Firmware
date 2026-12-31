@@ -1,5 +1,6 @@
 #include "battery.h"
 #include "board.h"
+#include "nmc_ocv_lut.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
@@ -21,39 +22,6 @@ static const char *TAG = "battery";
 static adc_oneshot_unit_handle_t s_adc_handle = NULL;
 static adc_cali_handle_t         s_cali_handle = NULL;
 static bool                      s_cali_enabled = false;
-
-static float calculate_soc(float v_bat)
-{
-    if (v_bat >= 4.18f) return 100.0f;
-    if (v_bat <= 3.00f) return 0.0f;
-
-    // Piecewise linear interpolation table for 18650 Li-ion cell
-    static const struct { float v; float soc; } lut[] = {
-        { 4.18f, 100.0f },
-        { 4.10f,  90.0f },
-        { 4.00f,  80.0f },
-        { 3.90f,  70.0f },
-        { 3.82f,  60.0f },
-        { 3.76f,  50.0f },
-        { 3.71f,  40.0f },
-        { 3.66f,  30.0f },
-        { 3.60f,  20.0f },
-        { 3.50f,  10.0f },
-        { 3.35f,   5.0f },
-        { 3.00f,   0.0f },
-    };
-
-    int n = sizeof(lut) / sizeof(lut[0]);
-    for (int i = 0; i < n - 1; i++)
-    {
-        if (v_bat <= lut[i].v && v_bat >= lut[i + 1].v)
-        {
-            float ratio = (v_bat - lut[i + 1].v) / (lut[i].v - lut[i + 1].v);
-            return lut[i + 1].soc + ratio * (lut[i].soc - lut[i + 1].soc);
-        }
-    }
-    return 0.0f;
-}
 
 esp_err_t battery_init(void)
 {
@@ -132,7 +100,7 @@ esp_err_t battery_get_info(battery_info_t *out)
     float v_bat = v_adc * DIVIDER_RATIO;
 
     out->voltage = v_bat;
-    out->soc = calculate_soc(v_bat);
+    out->soc = nmc_soc_from_ocv(v_bat) * 100.0f;
 
     // Read active-low charger status pins
     out->chrg_active = (gpio_get_level(PIN_CHRG_N) == 0);

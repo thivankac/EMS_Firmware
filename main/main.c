@@ -34,7 +34,7 @@
 
 // 1. Your firmware version. Change it for every build you upload: the
 //    console counts an update done once the board reports it.
-#define CLAVDA_FIRMWARE_VERSION "1.0.5"
+#define CLAVDA_FIRMWARE_VERSION "1.0.6"
 
 // 2. The library, then this board's credentials from the console.
 #include <ClavdaOTA.h>
@@ -651,7 +651,8 @@ static void cmd_help(void)
     clavda_serial_printf("  can [send|mon|tx|speed]        - CAN bus status & control\n");
     clavda_serial_printf("  ocpp [start|stop|mv|hb|tx]     - OCPP 1.6J status & control\n");
     clavda_serial_printf("  page <1|2|3>                   - Switch OLED page\n");
-    clavda_serial_printf("  wifi <ssid> <pass>             - Save Wi-Fi & reconnect\n");
+    clavda_serial_printf("  wifi <ssid> <pass>             - Save Wi-Fi & connect\n");
+    clavda_serial_printf("  wifi <scan|list|del <ssid>>    - Pick strongest RSSI / manage saved\n");
     clavda_serial_printf("  wifi portal                    - Start 192.168.4.1 setup AP\n");
     clavda_serial_printf("  clear                          - Clear serial monitor\n");
     clavda_serial_printf("  beep                           - Sound buzzer\n");
@@ -886,14 +887,31 @@ static void onMessage(const char *line, size_t len, void *user)
         wifi_app_start_portal();
         clavda_serial_printf("Setup AP \"%s\" active at http://192.168.4.1\n",
                              wifi_app_get_ap_ssid());
+    } else if (strcmp(line, "wifi scan") == 0) {
+        wifi_app_connect_strongest();
+        clavda_serial_printf("Scanning known Wi-Fi networks for strongest RSSI...\n");
+    } else if (strcmp(line, "wifi list") == 0) {
+        wifi_cred_t list[WIFI_MAX_SAVED];
+        size_t cnt = wifi_app_get_saved_list(list, WIFI_MAX_SAVED);
+        clavda_serial_printf("--- Saved Wi-Fi (%u/%d) ---\n", (unsigned)cnt, WIFI_MAX_SAVED);
+        for (size_t i = 0; i < cnt; i++) {
+            clavda_serial_printf("  %u. %s\n", (unsigned)(i + 1), list[i].ssid);
+        }
+        if (WIFI_DEFAULT_SSID[0] != '\0') {
+            clavda_serial_printf("  Default: %s\n", WIFI_DEFAULT_SSID);
+        }
+    } else if (strncmp(line, "wifi del ", 9) == 0 && line[9] != '\0') {
+        esp_err_t err = wifi_app_remove_credentials(line + 9);
+        clavda_serial_printf("Remove \"%s\": %s\n", line + 9,
+                             err == ESP_OK ? "OK" : esp_err_to_name(err));
     } else if (strncmp(line, "wifi ", 5) == 0) {
         char new_ssid[33] = {0}, new_pass[65] = {0};
         int n = sscanf(line + 5, "%32s %64s", new_ssid, new_pass);
         if (n >= 1) {
             wifi_app_set_credentials(new_ssid, (n == 2) ? new_pass : "");
-            clavda_serial_printf("Wi-Fi updated to \"%s\" (saved to NVS)\n", new_ssid);
+            clavda_serial_printf("Wi-Fi saved \"%s\" to NVS\n", new_ssid);
         } else {
-            clavda_serial_printf("Usage: wifi <ssid> <pass>  OR  wifi portal\n");
+            clavda_serial_printf("Usage: wifi <ssid> <pass> | wifi scan | wifi list | wifi del <ssid> | wifi portal\n");
         }
     } else if (strcmp(line, "clear") == 0 || strcmp(line, "cls") == 0) {
         clavda_serial_printf("\033[2J\033[H");

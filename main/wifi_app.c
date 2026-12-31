@@ -420,6 +420,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         s_retry_count = 0;
         ESP_LOGI(TAG, "Wi-Fi Connected! IP: %s (RSSI: %d dBm)", s_ip_str, wifi_app_get_rssi());
         log_mgr_event(LOG_LVL_INFO, "WIFI", "Connected to \"%s\" (%s)", s_ssid, s_ip_str);
+        log_manager_sync_time_now();
     }
 }
 

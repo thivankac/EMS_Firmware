@@ -29,6 +29,8 @@ extern bool ems_is_eco_mode(void);
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <time.h>
 
 #define DAILY_PREFIX        "d_"
@@ -1116,17 +1118,80 @@ static esp_err_t handle_reset_settings(httpd_req_t *req)
     return redirect_home(req);
 }
 
-void log_manager_start_web(void)
+static void on_sntp_time_sync(struct timeval *tv)
+{
+    (void)tv;
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char ts[32];
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+    ESP_LOGI(TAG, "SNTP time synced: %s", ts);
+    log_mgr_event(LOG_LVL_INFO, "TIME", "NTP time synced: %s", ts);
+}
+
+bool log_manager_is_time_synced(void)
+{
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    return (tm_now.tm_year + 1900 >= 2024);
+}
+
+void log_manager_sync_time_now(void)
 {
     app_config_t ac;
     app_config_get(&ac);
     setenv("TZ", ac.tz_str, 1);
     tzset();
+
     if (!esp_sntp_enabled()) {
         esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
         esp_sntp_setservername(0, "pool.ntp.org");
+        esp_sntp_set_time_sync_notification_cb(on_sntp_time_sync);
         esp_sntp_init();
+    } else {
+        esp_sntp_restart();
     }
+}
+
+esp_err_t log_manager_set_time_manual(const char *datetime_str)
+{
+    if (!datetime_str) return ESP_ERR_INVALID_ARG;
+    struct tm tm_in = {0};
+    if (sscanf(datetime_str, "%d-%d-%d %d:%d:%d",
+               &tm_in.tm_year, &tm_in.tm_mon, &tm_in.tm_mday,
+               &tm_in.tm_hour, &tm_in.tm_min, &tm_in.tm_sec) != 6) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (tm_in.tm_year < 2024 || tm_in.tm_mon < 1 || tm_in.tm_mon > 12 ||
+        tm_in.tm_mday < 1 || tm_in.tm_mday > 31 ||
+        tm_in.tm_hour < 0 || tm_in.tm_hour > 23 ||
+        tm_in.tm_min < 0 || tm_in.tm_min > 59 ||
+        tm_in.tm_sec < 0 || tm_in.tm_sec > 59) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    app_config_t ac;
+    app_config_get(&ac);
+    setenv("TZ", ac.tz_str, 1);
+    tzset();
+
+    tm_in.tm_year -= 1900;
+    tm_in.tm_mon  -= 1;
+    tm_in.tm_isdst = -1;
+    time_t epoch = mktime(&tm_in);
+    if (epoch <= 0) return ESP_FAIL;
+
+    struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    log_mgr_event(LOG_LVL_INFO, "TIME", "Manual time set: %s", datetime_str);
+    return ESP_OK;
+}
+
+void log_manager_start_web(void)
+{
+    log_manager_sync_time_now();
 
     if (!s_ready || s_web != NULL) return;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();

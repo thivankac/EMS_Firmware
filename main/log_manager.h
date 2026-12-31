@@ -59,6 +59,21 @@ void log_mgr_clear_idf(void);
  */
 bool log_mgr_get_last_event(char *out_text, size_t out_sz, log_lvl_t *out_lvl);
 
+/**
+ * @brief Return true once system wall-clock time is synced (>= 2024).
+ */
+bool log_manager_is_time_synced(void);
+
+/**
+ * @brief Apply NVS timezone and trigger/restart SNTP time synchronization now.
+ */
+void log_manager_sync_time_now(void);
+
+/**
+ * @brief Manually set local wall-clock time ("YYYY-MM-DD HH:MM:SS").
+ */
+esp_err_t log_manager_set_time_manual(const char *datetime_str);
+
 #ifdef __cplusplus
 }
 #endif

@@ -380,6 +380,7 @@ void meter_log_get_energy_totals(float *out_today, float *out_week,
         : NULL;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool live_used = false;
     FILE *f = fopen(ENERGY_DAILY_CSV_PATH, "r");
     if (f) {
         char line[96];
@@ -388,6 +389,12 @@ void meter_log_get_energy_totals(float *out_today, float *out_week,
             float sk = 0.0f, ek = 0.0f;
             unsigned long pw = 0;
             if (sscanf(line, "%11[^,],%f,%f,%lu", d, &sk, &ek, &pw) == 4 && strlen(d) == 10) {
+                if (s_day_date[0] != '\0' && strcmp(d, s_day_date) == 0) {
+                    sk = s_day_start_kwh;
+                    ek = s_day_end_kwh;
+                    pw = (unsigned long)s_day_peak_w;
+                    live_used = true;
+                }
                 float kwh = (ek > sk) ? (ek - sk) : 0.0f;
                 if (td_str[0] != '\0') {
                     if (strcmp(d, td_str) == 0) s_td += kwh;
@@ -417,6 +424,34 @@ void meter_log_get_energy_totals(float *out_today, float *out_week,
             }
         }
         fclose(f);
+    }
+    if (!live_used && s_day_date[0] != '\0') {
+        float kwh = (s_day_end_kwh > s_day_start_kwh) ? (s_day_end_kwh - s_day_start_kwh) : 0.0f;
+        if (td_str[0] != '\0') {
+            if (strcmp(s_day_date, td_str) == 0) s_td += kwh;
+            if (strncmp(s_day_date, mo_str, 7) == 0) s_mo += kwh;
+            if (strncmp(s_day_date, yr_str, 4) == 0) s_yr += kwh;
+            struct tm tm_d = {0};
+            int y = 0, m = 0, day = 0;
+            if (sscanf(s_day_date, "%d-%d-%d", &y, &m, &day) == 3) {
+                tm_d.tm_year = y - 1900;
+                tm_d.tm_mon  = m - 1;
+                tm_d.tm_mday = day;
+                tm_d.tm_hour = 12;
+                mktime(&tm_d);
+                char dwk[12] = {0};
+                strftime(dwk, sizeof(dwk), "%G-W%V", &tm_d);
+                if (strcmp(dwk, wk_str) == 0) s_wk += kwh;
+            }
+        }
+        if (ring) {
+            size_t idx = ring_cnt % max_days;
+            strncpy(ring[idx].date, s_day_date, sizeof(ring[idx].date) - 1);
+            ring[idx].date[sizeof(ring[idx].date) - 1] = '\0';
+            ring[idx].kwh = kwh;
+            ring[idx].peak_w = s_day_peak_w;
+            ring_cnt++;
+        }
     }
     xSemaphoreGive(s_lock);
 

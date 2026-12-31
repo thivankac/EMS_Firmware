@@ -26,6 +26,7 @@
 #include "can_bus.h"
 #include "ocpp_client.h"
 #include <string.h>
+#include <time.h>
 #include "esp_timer.h"
 #include "esp_sleep.h"
 #include "esp_wifi.h"
@@ -34,11 +35,11 @@
 
 // 1. Your firmware version. Change it for every build you upload: the
 //    console counts an update done once the board reports it.
-#define CLAVDA_FIRMWARE_VERSION "1.0.6"
+#define CLAVDA_FIRMWARE_VERSION "1.0.7"
 
 // 2. The library, then this board's credentials from the console.
 #include <ClavdaOTA.h>
-#include "clavda_EMS-ESP32-02.h"
+#include "clavda_EMS-ESP32-01.h"
 
 static const char *TAG = "ems";
 
@@ -629,6 +630,40 @@ static void cmd_ocpp(const char *args)
     }
 }
 
+static void cmd_time(const char *args)
+{
+    while (*args == ' ') args++;
+    if (*args == '\0') {
+        app_config_t ac;
+        app_config_get(&ac);
+        setenv("TZ", ac.tz_str, 1);
+        tzset();
+        time_t now = time(NULL);
+        struct tm tm_now;
+        localtime_r(&now, &tm_now);
+        char ts[32];
+        strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+        clavda_serial_printf("--- Clock / NTP ---\n");
+        clavda_serial_printf("  Local Time : %s (%s)\n", ts,
+                             log_manager_is_time_synced() ? "SYNCED" : "NOT SYNCED");
+        clavda_serial_printf("  Timezone   : %s\n", ac.tz_str);
+        return;
+    }
+    if (strcmp(args, "sync") == 0) {
+        log_manager_sync_time_now();
+        clavda_serial_printf("NTP sync triggered (pool.ntp.org)\n");
+    } else if (strncmp(args, "set ", 4) == 0) {
+        esp_err_t err = log_manager_set_time_manual(args + 4);
+        if (err == ESP_OK) {
+            clavda_serial_printf("Clock set to %s\n", args + 4);
+        } else {
+            clavda_serial_printf("Usage: time set YYYY-MM-DD HH:MM:SS\n");
+        }
+    } else {
+        clavda_serial_printf("Usage: time | time sync | time set YYYY-MM-DD HH:MM:SS\n");
+    }
+}
+
 static void cmd_help(void)
 {
     clavda_serial_printf("=== EMS Commands ===\n");
@@ -650,6 +685,7 @@ static void cmd_help(void)
     clavda_serial_printf("  rs485 <text>                   - Send text over RS-485\n");
     clavda_serial_printf("  can [send|mon|tx|speed]        - CAN bus status & control\n");
     clavda_serial_printf("  ocpp [start|stop|mv|hb|tx]     - OCPP 1.6J status & control\n");
+    clavda_serial_printf("  time [sync|set YYYY-MM-DD HH:MM:SS] - Show/sync/set RTC clock\n");
     clavda_serial_printf("  page <1|2|3>                   - Switch OLED page\n");
     clavda_serial_printf("  wifi <ssid> <pass>             - Save Wi-Fi & connect\n");
     clavda_serial_printf("  wifi <scan|list|del <ssid>>    - Pick strongest RSSI / manage saved\n");
@@ -736,7 +772,7 @@ static void cmd_set(const char *args)
     app_config_t c;
     app_config_get(&c);
     if      (strcmp(key, "loc") == 0)        { strncpy(c.location, val, sizeof(c.location) - 1); c.location[sizeof(c.location) - 1] = '\0'; }
-    else if (strcmp(key, "tz") == 0)         { strncpy(c.tz_str, val, sizeof(c.tz_str) - 1); c.tz_str[sizeof(c.tz_str) - 1] = '\0'; }
+    else if (strcmp(key, "tz") == 0)         { strncpy(c.tz_str, val, sizeof(c.tz_str) - 1); c.tz_str[sizeof(c.tz_str) - 1] = '\0'; setenv("TZ", c.tz_str, 1); tzset(); }
     else if (strcmp(key, "phase") == 0)      c.phase_count    = (uint8_t)atoi(val);
     else if (strcmp(key, "ov") == 0)         c.over_volt_v    = strtof(val, NULL);
     else if (strcmp(key, "uv") == 0)         c.under_volt_v   = strtof(val, NULL);
@@ -928,6 +964,10 @@ static void onMessage(const char *line, size_t len, void *user)
         cmd_ocpp("");
     } else if (strncmp(line, "ocpp ", 5) == 0) {
         cmd_ocpp(line + 5);
+    } else if (strcmp(line, "time") == 0) {
+        cmd_time("");
+    } else if (strncmp(line, "time ", 5) == 0) {
+        cmd_time(line + 5);
     } else if (strcmp(line, "energy") == 0) {
         cmd_energy();
     } else if (strcmp(line, "config") == 0) {
@@ -1249,6 +1289,12 @@ void app_main(void)
         }
         if (now - lastReport >= pdMS_TO_TICKS(5000)) {
             lastReport = now;
+            static TickType_t lastNtpRetry = 0;
+            if (!log_manager_is_time_synced() && wifi_app_is_connected() &&
+                (lastNtpRetry == 0 || (now - lastNtpRetry >= pdMS_TO_TICKS(60000)))) {
+                lastNtpRetry = now;
+                log_manager_sync_time_now();
+            }
 
             energy_meter_snapshot_t s;
             bool meter_ok = (energy_meter_get(&s) && s.valid);

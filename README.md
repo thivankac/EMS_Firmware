@@ -120,6 +120,7 @@ Open the device's Serial Monitor in Clavda and type any of these commands:
 | `can speed <125\|250\|500\|1000>` | Change CAN bitrate in kbps (default `500` kbps) |
 | `ocpp` / `ocpp <start\|stop\|reconnect>` | Show OCPP 1.6J status or enable/disable/reconnect CSMS |
 | `ocpp mv` / `ocpp hb` / `ocpp tx start\|stop` | Trigger OCPP `MeterValues`, `Heartbeat`, or `StartTransaction`/`StopTransaction` |
+| `time` / `time sync` / `time set <YYYY-MM-DD HH:MM:SS>` | Show local RTC clock & NTP sync status, force NTP resync, or set time manually |
 | `page <1\|2\|3>` | Remotely switch the OLED display page |
 | `wifi <ssid> <pass>` | Save Wi-Fi credentials to the NVS known-network list (up to 5) and connect |
 | `wifi scan` / `wifi list` / `wifi del <ssid>` | Scan & connect to strongest known RSSI, list saved networks, or remove one |

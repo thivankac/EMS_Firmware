@@ -13,6 +13,7 @@
 #define EM_ATTEMPTS      2        /* tries per poll before it counts as a failure */
 #define EM_READY_TRIES   10       /* how often to ask "are you awake?" after power-up */
 #define EM_READY_GAP_MS  300
+#define EM_DIR_TRIES     5        /* give up on the direction register after this many misses */
 
 
 #define EM_MIN_VOLTS     200.0f
@@ -37,7 +38,7 @@ static bool mains_looks_present(const jsy_measurements_t *m)
            m->voltage_frequency <= EM_MAX_HZ;
 }
 
-static void record_result(jsy_status_t st, const jsy_measurements_t *m)
+static void record_result(jsy_status_t st, const jsy_measurements_t *m, bool dir_ok, uint16_t dir)
 {
     bool mains = (st == JSY_OK) && mains_looks_present(m);   /* computed outside the lock */
 
@@ -46,7 +47,10 @@ static void record_result(jsy_status_t st, const jsy_measurements_t *m)
     if (st == JSY_OK)
     {
         s_snap.data                 = *m;
-        s_snap.valid                = true;
+        s_snap.has_data             = true;
+        s_snap.direction_known      = dir_ok;
+        s_snap.exporting            = dir_ok && (dir & 0x08);
+        s_snap.phase_export_mask    = dir_ok ? (uint8_t)(dir & 0x07) : 0;
         s_snap.mains_present        = mains;
         s_snap.ok_count++;
         s_snap.consecutive_failures = 0;
@@ -130,6 +134,7 @@ static void energy_meter_task(void *arg)
         ESP_LOGE(TAG, "meter did not answer after power-up; will keep trying");
     }
 
+    int dir_misses = 0;
     while (1)
     {
         jsy_measurements_t m = {0};
@@ -142,7 +147,18 @@ static void energy_meter_task(void *arg)
             ESP_LOGW(TAG, "attempt %d/%d failed: %s", attempt, EM_ATTEMPTS, jsy_status_str(st));
         }
 
-        record_result(st, &m);
+        /* Read separately so a meter variant without this register still measures normally */
+        uint16_t dir = 0;
+        bool dir_ok = false;
+        if (st == JSY_OK && dir_misses < EM_DIR_TRIES)
+        {
+            dir_ok = (jsy_read_registers(&dev, JSY_REG_POWER_DIRECTION, 1, &dir) == JSY_OK);
+            dir_misses = dir_ok ? 0 : dir_misses + 1;
+            if (dir_misses == EM_DIR_TRIES)
+                ESP_LOGW(TAG, "no power direction register; export cannot be detected");
+        }
+
+        record_result(st, &m, dir_ok, dir);
         vTaskDelay(pdMS_TO_TICKS(EM_POLL_MS));
     }
 }
@@ -178,9 +194,13 @@ bool energy_meter_get(energy_meter_snapshot_t *out)
     last_ok = s_last_ok_us;
     xSemaphoreGive(s_lock);
 
-    if (out->valid)
+    /* A dead meter must not look alive: old data stays readable but is not valid */
+    out->valid = false;
+    if (out->has_data)
     {
-        out->age_ms = (uint32_t)((esp_timer_get_time() - last_ok) / 1000);
+        int64_t age = (esp_timer_get_time() - last_ok) / 1000;
+        out->age_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
+        out->valid  = age <= EM_STALE_MS;
     }
     return true;
 }

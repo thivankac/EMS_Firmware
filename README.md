@@ -41,7 +41,9 @@ EMS_t1/
     ├── rs485_port.h / .c       # UART2 RS-485 driver (auto hardware direction via SN65HVD11HD)
     ├── modem_4g.h / .c         # Mini PCIe 4G LTE modem AT driver (shares UART_NUM_2 when enabled)
     ├── can_bus.h / .c          # TWAI CAN 2.0B driver (500 kbps), RX monitor, 0x300-0x304 broadcaster
-    ├── ocpp_client.h / .cpp    # OCPP 1.6J WebSocket (ws/wss) client & Smart Charging profiles
+    ├── ocpp_client.h / .cpp    # OCPP 1.6J WebSocket (ws/wss) client
+    ├── ocpp_profiles.h / .c    # OCPP charging-profile store and limit calculation (PC-testable, see test/host)
+    ├── wifi_secrets.h          # Optional local fallback Wi-Fi credentials (ignored by Git)
     ├── meter_log.h / .c        # SPIFFS CSV logger (/spiffs/meter.csv) and 400-day daily energy totals
     ├── log_manager.h / .c      # 30-day event logger, IDF error log, and HTTP Web UI on port 8080
     ├── ems_dash.h / .c         # Clavda Dashboard widgets & relay/buzzer control callbacks
@@ -119,7 +121,8 @@ Open the device's Serial Monitor in Clavda and type any of these commands:
 | `can mon <on\|off>` / `can tx <on\|off>` | Toggle live CAN RX frame monitor or 2 s EMS telemetry broadcast |
 | `can speed <125\|250\|500\|1000>` | Change CAN bitrate in kbps (default `500` kbps) |
 | `ocpp` / `ocpp <start\|stop\|reconnect>` | Show OCPP 1.6J status or enable/disable/reconnect CSMS |
-| `ocpp mv` / `ocpp hb` / `ocpp tx start\|stop` | Trigger OCPP `MeterValues`, `Heartbeat`, or `StartTransaction`/`StopTransaction` |
+| `ocpp mv` / `ocpp hb` / `ocpp tx start [tag]\|stop` | Queue OCPP `MeterValues`, `Heartbeat`, or a test session (`tx start` needs `ocpp sim on`) |
+| `ocpp sim <on\|off>` | Allow test charging sessions without a charger (always OFF after boot) |
 | `time` / `time sync` / `time set <YYYY-MM-DD HH:MM:SS>` | Show local RTC clock & NTP sync status, force NTP resync, or set time manually |
 | `page <1\|2\|3>` | Remotely switch the OLED display page |
 | `wifi <ssid> <pass>` | Save Wi-Fi credentials to the NVS known-network list (up to 5) and connect |
@@ -177,6 +180,13 @@ set ocpp_id EMS-ESP32-01
 set ocpp_en 1
 ocpp
 ```
+
+Behaviour to know about:
+
+* **The EMS does not control a charger yet.** Limits are calculated and shown (CLI, CAN `0x304`) but not enforced, and `RemoteStartTransaction` is rejected unless `ocpp sim on` is active.
+* `ChargePointMaxProfile`, `TxDefaultProfile` and `TxProfile` are supported with periods, `duration`, validity dates and daily/weekly recurrence. A profile inside `RemoteStartTransaction` is ignored.
+* Transaction messages are kept and retried across reconnects, but the queue and charging profiles are lost on reboot.
+* Meter readings older than 10 s count as invalid: they are not sent over OCPP or CAN, and OCPP reports `PowerMeterFailure`.
 
 ---
 
@@ -241,7 +251,7 @@ Open `http://<device-ip>:8080` on the same LAN to access:
 
 ## 9. Building & Flashing
 
-1. **Change default fallback Wi-Fi (optional):** Edit `WIFI_DEFAULT_SSID` and `WIFI_DEFAULT_PASSWORD` in `main/wifi_app.h` (set to `""` to boot unprovisioned units straight into Setup AP mode).
+1. **Set a fallback Wi-Fi (optional):** Create `main/wifi_secrets.h` containing `#define WIFI_DEFAULT_SSID "..."` and `#define WIFI_DEFAULT_PASSWORD "..."`. Git ignores this file. Without it, unprovisioned units boot straight into Setup AP mode.
 2. **Bump firmware version before OTA uploads:** Update `#define CLAVDA_FIRMWARE_VERSION` at the top of `main/main.c`. After building, the OTA binary is at **`build/EMS_t1.bin`**.
 3. **Build & Flash over USB** (from an ESP-IDF Command Prompt / PowerShell):
    ```cmd

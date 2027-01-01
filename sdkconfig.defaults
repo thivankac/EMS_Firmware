@@ -1,0 +1,18 @@
+# Settings this project needs; everything else uses the ESP-IDF default.
+# An existing sdkconfig takes priority over this file.
+CONFIG_IDF_TARGET="esp32s3"
+
+# 16 MB flash with the OTA/SPIFFS layout in partitions.csv
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# 8 MB octal PSRAM of the N16R8 module; boots without it if it is missing
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y

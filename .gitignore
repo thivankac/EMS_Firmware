@@ -2,6 +2,9 @@
 main/clavda_device.h
 main/clavda_EMS-*.h
 
+# Local fallback Wi-Fi credentials
+main/wifi_secrets.h
+
 # macOS
 .DS_Store
 .AppleDouble

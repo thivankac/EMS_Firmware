@@ -8,10 +8,18 @@
 extern "C" {
 #endif
 
-// Fallback defaults used alongside saved NVS networks when scanning for strongest RSSI.
-// Set to "" if you want a fresh commercial unit to boot straight into Setup AP mode.
-#define WIFI_DEFAULT_SSID       "chargeNET"
-#define WIFI_DEFAULT_PASSWORD   "JB390BEAM2D"
+// Optional fallback network, used alongside the networks saved in NVS. Define
+// WIFI_DEFAULT_SSID and WIFI_DEFAULT_PASSWORD in main/wifi_secrets.h, which Git ignores.
+// Without that file a new unit boots straight into Setup AP mode.
+#if __has_include("wifi_secrets.h")
+#include "wifi_secrets.h"
+#endif
+#ifndef WIFI_DEFAULT_SSID
+#define WIFI_DEFAULT_SSID       ""
+#endif
+#ifndef WIFI_DEFAULT_PASSWORD
+#define WIFI_DEFAULT_PASSWORD   ""
+#endif
 #define WIFI_MAX_SAVED          5
 
 typedef struct {

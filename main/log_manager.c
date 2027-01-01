@@ -686,7 +686,7 @@ static esp_err_t handle_web_root(httpd_req_t *req)
     /* Tab 1: Daily Events */
     httpd_resp_sendstr_chunk(req, "<div id='p-ev' class='pane act'><div class='split'><div class='card'>"
         "<div class='rowh'><h2>Dates</h2>"
-        "<a class='btn red' href='/clear/events' onclick=\"return pinNav(this.href,'Clear all daily logs?')\">Clear All</a></div>"
+        "<a class='btn red' href='#' onclick=\"return pinPost('/clear/events','Clear all daily logs?')\">Clear All</a></div>"
         "<div style='display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px'>"
         "<input id='dsch' type='text' placeholder='Search YYYY-MM-DD...' oninput='fd(this.value)' "
         "style='flex:1 1 130px;min-width:0;padding:6px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:12px'>"
@@ -747,7 +747,7 @@ static esp_err_t handle_web_root(httpd_req_t *req)
     httpd_resp_sendstr_chunk(req,
              "<div style='font-size:12px;color:#94a3b8'>Low-level driver, Modbus &amp; Wi-Fi messages for firmware troubleshooting.</div></div><div>"
              "<a class='btn' href='/download/idf'>Download idf_err.log</a> "
-             "<a class='btn red' href='/clear/idf' onclick=\"return pinNav(this.href,'Clear IDF debug log?')\">Clear</a>"
+             "<a class='btn red' href='#' onclick=\"return pinPost('/clear/idf','Clear IDF debug log?')\">Clear</a>"
              "</div></div><div style='overflow-x:auto;max-height:460px'><table id='idftbl'></table></div>"
              "<pre id='idfraw' style='display:none'>");
     if (has_query && is_valid_date_str(view_date)) {
@@ -773,7 +773,7 @@ static esp_err_t handle_web_root(httpd_req_t *req)
         httpd_resp_sendstr_chunk(req, row);
     }
     httpd_resp_sendstr_chunk(req,
-             "<a class='btn red' href='/clear/csv' onclick=\"return pinNav(this.href,'Clear meter.csv?')\">Clear CSV</a>"
+             "<a class='btn red' href='#' onclick=\"return pinPost('/clear/csv','Clear meter.csv?')\">Clear CSV</a>"
              "</div></div><div style='overflow-x:auto'><table id='csvtbl'></table></div>"
              "<pre id='csvraw' style='display:none'>");
     if (has_query && is_valid_date_str(view_date)) {
@@ -813,7 +813,7 @@ static esp_err_t handle_web_root(httpd_req_t *req)
         "<div class='rowh'><h2>Thresholds &amp; System Settings</h2>"
         "<div><span id='cfgMsg' style='font-size:12px;color:#10b981;margin-right:8px'></span>"
         "<button class='btn' onclick='saveCfg()'>Save Settings</button> "
-        "<a class='btn red' href='/reset/settings' onclick=\"return pinNav(this.href,'Reset all settings to defaults?')\">Reset Defaults</a></div></div>"
+        "<a class='btn red' href='#' onclick=\"return pinPost('/reset/settings','Reset all settings to defaults?')\">Reset Defaults</a></div></div>"
         "<div class='grid'>"
         "<div class='stat'><div class='lbl'>Over-Voltage (V)</div><input id='c_ov' class='inp' type='number' step='0.5' value='%.1f'></div>"
         "<div class='stat'><div class='lbl'>Under-Voltage (V)</div><input id='c_uv' class='inp' type='number' step='0.5' value='%.1f'></div>"
@@ -845,7 +845,10 @@ static esp_err_t handle_web_root(httpd_req_t *req)
     httpd_resp_sendstr_chunk(req,
         "let evLines=[],csvRows=[],enDays=[],curEvLvl='',curEnMode='d',curTab='ev',arTimer=null;"
         "function getPin(){if(!HAS_PIN)return '';let p=sessionStorage.getItem('ems_pin')||'';if(!p){p=prompt('Enter Admin PIN:')||'';if(p)sessionStorage.setItem('ems_pin',p);}return p;}"
-        "function pinNav(u,msg){if(msg&&!confirm(msg))return false;if(!HAS_PIN)return true;const p=getPin();if(!p)return false;location=u+(u.includes('?')?'&':'?')+'pin='+encodeURIComponent(p);return false;}"
+        "async function emsPost(u,body){const p=getPin();if(HAS_PIN&&!p)return null;"
+        "const r=await fetch(u,{method:'POST',headers:{'X-EMS-PIN':encodeURIComponent(p)||'-','Content-Type':'application/x-www-form-urlencoded'},body:body||''});"
+        "if(r.status===401)sessionStorage.removeItem('ems_pin');return r;}"
+        "function pinPost(u,msg){if(!confirm(msg))return false;emsPost(u).then(r=>{if(!r)return;if(r.ok)location.reload();else alert(r.status===401?'Invalid PIN':'Request failed');});return false;}"
         "function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;');}"
         "function fmtTs(t){const m=t.match(/^(\\d{4}-\\d{2}-\\d{2})\\s+(\\d{2}):(\\d{2}):(\\d{2})$/);"
         "if(!m)return esc(t);let h=parseInt(m[2],10),ap=h>=12?'PM':'AM';h=h%12||12;"
@@ -946,11 +949,11 @@ static esp_err_t handle_web_root(httpd_req_t *req)
         "(function(){const t=sessionStorage.getItem('ems_tab'),tm={ev:0,csv:1,en:2,idf:3,cfg:4};"
         "if(t&&tm[t]!==undefined){st(t,document.querySelectorAll('.tab')[tm[t]]);}"
         "if(sessionStorage.getItem('ems_ar')==='1'){document.getElementById('ar').checked=true;toggleAr(true);}})();"
-        "async function saveCfg(){const p=getPin();if(HAS_PIN&&!p)return;"
+        "async function saveCfg(){"
         "const q=new URLSearchParams({ov:c_ov.value,uv:c_uv.value,oc:c_oc.value,bl:c_bl.value,bc:c_bc.value,"
         "ed:c_ed.value,ss:c_ss.value,sw:c_sw.value,ci:c_ci.value,tz:c_tz.value,ph:c_ph.value,tf:c_tf.value,loc:c_loc.value,bp:c_bp.checked?1:0});"
-        "if(c_pn.value)q.set('pn',c_pn.value);if(p)q.set('pin',p);"
-        "const r=await fetch('/save/settings?'+q.toString());if(r.status===401){sessionStorage.removeItem('ems_pin');cfgMsg.textContent='Invalid PIN';return;}"
+        "if(c_pn.value)q.set('pn',c_pn.value);"
+        "const r=await emsPost('/save/settings',q.toString());if(!r)return;if(r.status===401){cfgMsg.textContent='Invalid PIN';return;}"
         "cfgMsg.textContent=r.ok?'Saved to NVS!':'Save failed';if(r.ok)setTimeout(()=>location.reload(),700);}"
         "function fl(k,b){document.querySelectorAll('.fbtn').forEach(x=>x.classList.remove('act'));b.classList.add('act');renderEv(k);}"
         "function fd(q){q=q.trim().toLowerCase();document.querySelectorAll('#dtbl tr').forEach((r,i)=>{"
@@ -976,17 +979,21 @@ static esp_err_t handle_dl_day(httpd_req_t *req)
     return send_download(req, path, fname);
 }
 
+static void url_decode_in_place(char *s);
+
+/* Every state-changing request must carry X-EMS-PIN, even when no PIN is set (it is then
+ * "-"): other websites cannot add that header, so they cannot trigger changes here. */
 static bool check_pin(httpd_req_t *req)
 {
     app_config_t c;
     app_config_get(&c);
-    if (c.admin_pin[0] == '\0') return true;
 
-    char q[256] = {0}, pin[20] = {0};
-    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
-        httpd_query_key_value(q, "pin", pin, sizeof(pin)) == ESP_OK &&
-        strcmp(pin, c.admin_pin) == 0) {
-        return true;
+    char pin[64] = {0};
+    if (httpd_req_get_hdr_value_str(req, "X-EMS-PIN", pin, sizeof(pin)) == ESP_OK) {
+        url_decode_in_place(pin);
+        if (strcmp(pin, c.admin_pin) == 0) return true;
+        if (c.admin_pin[0] == '\0') return true;
+        vTaskDelay(pdMS_TO_TICKS(500));   /* slow down guessing */
     }
     httpd_resp_set_status(req, "401 Unauthorized");
     httpd_resp_sendstr(req, "Invalid or missing PIN");
@@ -1029,17 +1036,9 @@ static esp_err_t handle_dl_csv(httpd_req_t *req)
     return ESP_OK;
 }
 
-static esp_err_t redirect_home(httpd_req_t *req)
-{
-    httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", "/");
-    httpd_resp_send(req, NULL, 0);
-    return ESP_OK;
-}
-
-static esp_err_t handle_clr_events(httpd_req_t *req) { if (!check_pin(req)) return ESP_OK; log_mgr_clear_events(); return redirect_home(req); }
-static esp_err_t handle_clr_idf(httpd_req_t *req)    { if (!check_pin(req)) return ESP_OK; log_mgr_clear_idf();    return redirect_home(req); }
-static esp_err_t handle_clr_csv(httpd_req_t *req)    { if (!check_pin(req)) return ESP_OK; meter_log_clear(); log_mgr_event(LOG_LVL_INFO, "CFG", "Meter CSV cleared"); return redirect_home(req); }
+static esp_err_t handle_clr_events(httpd_req_t *req) { if (!check_pin(req)) return ESP_OK; log_mgr_clear_events(); return httpd_resp_sendstr(req, "OK"); }
+static esp_err_t handle_clr_idf(httpd_req_t *req)    { if (!check_pin(req)) return ESP_OK; log_mgr_clear_idf();    return httpd_resp_sendstr(req, "OK"); }
+static esp_err_t handle_clr_csv(httpd_req_t *req)    { if (!check_pin(req)) return ESP_OK; meter_log_clear(); log_mgr_event(LOG_LVL_INFO, "CFG", "Meter CSV cleared"); return httpd_resp_sendstr(req, "OK"); }
 
 static void url_decode_in_place(char *s)
 {
@@ -1062,10 +1061,20 @@ static void url_decode_in_place(char *s)
 static esp_err_t handle_save_settings(httpd_req_t *req)
 {
     if (!check_pin(req)) return ESP_OK;
-    char q[384] = {0}, v[36] = {0};
-    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing query");
-        return ESP_OK;
+    char q[640] = {0}, v[100] = {0};
+    size_t got = 0;
+    if (req->content_len == 0 || req->content_len >= sizeof(q)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad form size");
+        return ESP_FAIL;
+    }
+    while (got < req->content_len) {
+        int r = httpd_req_recv(req, q + got, req->content_len - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, NULL);
+            return ESP_FAIL;
+        }
+        if (r <= 0) return ESP_FAIL;
+        got += (size_t)r;
     }
     app_config_t c;
     app_config_get(&c);
@@ -1115,7 +1124,7 @@ static esp_err_t handle_reset_settings(httpd_req_t *req)
     setenv("TZ", c.tz_str, 1);
     tzset();
     log_mgr_event(LOG_LVL_INFO, "CFG", "Settings reset to defaults");
-    return redirect_home(req);
+    return httpd_resp_sendstr(req, "OK");
 }
 
 static void on_sntp_time_sync(struct timeval *tv)
@@ -1209,11 +1218,11 @@ void log_manager_start_web(void)
             { .uri = "/download/idf",   .method = HTTP_GET, .handler = handle_dl_idf },
             { .uri = "/download/csv",   .method = HTTP_GET, .handler = handle_dl_csv },
             { .uri = "/download/energy",.method = HTTP_GET, .handler = handle_dl_energy },
-            { .uri = "/clear/events",   .method = HTTP_GET, .handler = handle_clr_events },
-            { .uri = "/clear/idf",      .method = HTTP_GET, .handler = handle_clr_idf },
-            { .uri = "/clear/csv",      .method = HTTP_GET, .handler = handle_clr_csv },
-            { .uri = "/save/settings",  .method = HTTP_GET, .handler = handle_save_settings },
-            { .uri = "/reset/settings", .method = HTTP_GET, .handler = handle_reset_settings },
+            { .uri = "/clear/events",   .method = HTTP_POST, .handler = handle_clr_events },
+            { .uri = "/clear/idf",      .method = HTTP_POST, .handler = handle_clr_idf },
+            { .uri = "/clear/csv",      .method = HTTP_POST, .handler = handle_clr_csv },
+            { .uri = "/save/settings",  .method = HTTP_POST, .handler = handle_save_settings },
+            { .uri = "/reset/settings", .method = HTTP_POST, .handler = handle_reset_settings },
         };
         for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
             httpd_register_uri_handler(s_web, &uris[i]);

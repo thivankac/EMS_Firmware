@@ -35,7 +35,7 @@
 
 // 1. Your firmware version. Change it for every build you upload: the
 //    console counts an update done once the board reports it.
-#define CLAVDA_FIRMWARE_VERSION "1.0.7"
+#define CLAVDA_FIRMWARE_VERSION "1.1.0"
 
 // 2. The library, then this board's credentials from the console.
 #include <ClavdaOTA.h>
@@ -472,7 +472,12 @@ static void cmd_meter(void)
     }
     if (!s.valid) {
         clavda_serial_printf("--- Energy Meter ---\n");
-        clavda_serial_printf("  Status     : Waiting (%s)\n", jsy_status_str(s.last_status));
+        if (s.has_data) {
+            clavda_serial_printf("  Status     : NO DATA for %lu s (%s)\n",
+                                 (unsigned long)(s.age_ms / 1000U), jsy_status_str(s.last_status));
+        } else {
+            clavda_serial_printf("  Status     : Waiting (%s)\n", jsy_status_str(s.last_status));
+        }
         clavda_serial_printf("  Polls      : ok=%lu  fail=%lu\n",
                              (unsigned long)s.ok_count, (unsigned long)s.fail_count);
         return;
@@ -482,7 +487,8 @@ static void cmd_meter(void)
     clavda_serial_printf("--- Energy Meter (%u-Phase) ---\n", (unsigned)cfg.phase_count);
     clavda_serial_printf("  Mains      : %s\n", s.mains_present ? "OK" : "NO");
     clavda_serial_printf("  Frequency  : %.2f Hz\n", s.data.voltage_frequency);
-    clavda_serial_printf("  Total P    : %lu W\n", (unsigned long)s.data.total_active_power_w);
+    clavda_serial_printf("  Total P    : %lu W (%s)\n", (unsigned long)s.data.total_active_power_w,
+                         !s.direction_known ? "direction unknown" : s.exporting ? "EXPORT" : "import");
     clavda_serial_printf("  Total E    : %.2f kWh\n", s.data.total_energy_kwh);
     clavda_serial_printf("  Power Fac  : %.2f\n", s.data.power_factor_total);
     clavda_serial_printf("  Phase A    : %.1f V  |  %.2f A  |  %.2f kWh\n", s.data.voltage_a, s.data.current_a, s.data.energy_a_kwh);
@@ -593,8 +599,9 @@ static void cmd_ocpp(const char *args)
         } else {
             clavda_serial_printf("  Limit     : Unlimited (no active profile)\n");
         }
-        clavda_serial_printf("  Msgs TX/RX: %lu / %lu\n",
-                             (unsigned long)st.tx_msgs, (unsigned long)st.rx_msgs);
+        clavda_serial_printf("  Msgs TX/RX: %lu / %lu | Queued: %lu | Simulation: %s\n",
+                             (unsigned long)st.tx_msgs, (unsigned long)st.rx_msgs,
+                             (unsigned long)st.queued, st.simulate ? "ON" : "OFF");
         return;
     }
 
@@ -617,16 +624,22 @@ static void cmd_ocpp(const char *args)
     } else if (strcmp(args, "hb") == 0) {
         esp_err_t err = ocpp_client_send_heartbeat();
         clavda_serial_printf("OCPP Heartbeat -> %s\n", esp_err_to_name(err));
+    } else if (strcmp(args, "sim on") == 0 || strcmp(args, "sim off") == 0) {
+        bool on = (strcmp(args, "sim on") == 0);
+        ocpp_client_set_simulation(on);
+        clavda_serial_printf("OCPP simulation -> %s%s\n", on ? "ON" : "OFF",
+                             on ? " (test only: no charger is controlled)" : "");
     } else if (strncmp(args, "tx start", 8) == 0) {
         const char *tag = args + 8;
         while (*tag == ' ') tag++;
         esp_err_t err = ocpp_client_start_tx(*tag ? tag : "EMS-LOCAL");
-        clavda_serial_printf("OCPP StartTransaction -> %s\n", esp_err_to_name(err));
+        clavda_serial_printf("OCPP Authorize + StartTransaction -> %s\n", esp_err_to_name(err));
+        if (err == ESP_ERR_INVALID_STATE) clavda_serial_printf("  Needs: connected, no active session, and \"ocpp sim on\"\n");
     } else if (strcmp(args, "tx stop") == 0) {
         esp_err_t err = ocpp_client_stop_tx("Local");
         clavda_serial_printf("OCPP StopTransaction -> %s\n", esp_err_to_name(err));
     } else {
-        clavda_serial_printf("Usage: ocpp | ocpp start|stop|reconnect|mv|hb | ocpp tx start [tag] | ocpp tx stop\n");
+        clavda_serial_printf("Usage: ocpp | ocpp start|stop|reconnect|mv|hb | ocpp sim on|off | ocpp tx start [tag] | ocpp tx stop\n");
     }
 }
 
@@ -684,7 +697,7 @@ static void cmd_help(void)
     clavda_serial_printf("  rail <em|can485|pcie> <on|off> - Switch power rail\n");
     clavda_serial_printf("  rs485 <text>                   - Send text over RS-485\n");
     clavda_serial_printf("  can [send|mon|tx|speed]        - CAN bus status & control\n");
-    clavda_serial_printf("  ocpp [start|stop|mv|hb|tx]     - OCPP 1.6J status & control\n");
+    clavda_serial_printf("  ocpp [start|stop|mv|hb|sim|tx] - OCPP 1.6J status & control\n");
     clavda_serial_printf("  time [sync|set YYYY-MM-DD HH:MM:SS] - Show/sync/set RTC clock\n");
     clavda_serial_printf("  page <1|2|3>                   - Switch OLED page\n");
     clavda_serial_printf("  wifi <ssid> <pass>             - Save Wi-Fi & connect\n");

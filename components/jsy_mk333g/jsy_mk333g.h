@@ -49,6 +49,9 @@
 #define JSY_REG_TOTAL_ENERGY_HIGH  (0x0120)
 #define JSY_REG_TOTAL_ENERGY_LOW   (0x0121)
 
+/* Status word 1: bit0..2 = phase A..C active power reversed, bit3 = total reversed */
+#define JSY_REG_POWER_DIRECTION    (0x0132)
+
 #define JSY_REG_MODEL (0x0000)
 #define JSY_REG_ADDR_BAUD (0x0004)
 #define JSY_REG_VOLTAGE_LIMIT (0x0020)
